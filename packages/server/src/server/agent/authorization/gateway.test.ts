@@ -100,9 +100,52 @@ describe("AuthorizationGateway", () => {
       context: CONTEXT,
     });
 
-    expect(invalid.decision).toMatchObject({ outcome: "DENY", reasonCode: "resource-scope-denied" });
-    expect(unknown.decision).toMatchObject({ outcome: "DENY", reasonCode: "resource-scope-denied" });
+    expect(invalid.decision).toMatchObject({
+      outcome: "DENY",
+      reasonCode: "resource-scope-denied",
+    });
+    expect(unknown.decision).toMatchObject({
+      outcome: "DENY",
+      reasonCode: "resource-scope-denied",
+    });
     expect(requests.map((request) => request.resource.scope)).toEqual(["UNOWNED", "UNOWNED"]);
+    expect(calls).toBe(0);
+  });
+
+  it("revalidates bindings and requires opaque identities before mutation dispatch", async () => {
+    const gateway = new AuthorizationGateway(engineSpy([]));
+    let canonicalizations = 0;
+    let calls = 0;
+    gateway.register("archive_workspace", {
+      action: "git.worktree.archive",
+      requiresOpaqueDispatch: true,
+      canonicalize: () => {
+        canonicalizations += 1;
+        return {
+          value: { workspaceId: "child" },
+          dispatchValue: { workspaceId: "child", inode: String(canonicalizations) },
+          resource: {
+            kind: "workspace",
+            canonicalId: "child",
+            scope: "OWNED",
+            protectionLevel: "STANDARD",
+          },
+        };
+      },
+      handle: () => {
+        calls += 1;
+      },
+    });
+
+    await expect(
+      gateway.execute({
+        toolName: "archive_workspace",
+        toolCallId: "call-binding-change",
+        rawInput: { workspaceId: "child" },
+        context: CONTEXT,
+      }),
+    ).rejects.toThrow("Authorization binding changed before dispatch");
+    expect(canonicalizations).toBe(2);
     expect(calls).toBe(0);
   });
   it("[PERF] keeps tool interception below the 25 ms p95 budget", async () => {

@@ -111,7 +111,10 @@ describe("findLatestPermissionRequest", () => {
   it("returns the most recently inserted request", () => {
     const pending = new Map([
       ["first", { id: "first", provider: "claude", name: "a", kind: "tool" } as const],
-      ["second", { id: "second", provider: "omp", name: "git.push.branch", kind: "capability" } as const],
+      [
+        "second",
+        { id: "second", provider: "omp", name: "git.push.branch", kind: "capability" } as const,
+      ],
     ]);
 
     expect(findLatestPermissionRequest(pending)?.id).toBe("second");

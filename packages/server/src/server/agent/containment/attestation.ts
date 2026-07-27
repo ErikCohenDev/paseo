@@ -4,7 +4,7 @@ import { isAbsolute } from "node:path";
 
 export const OMP_CONTAINMENT_DENIAL =
   "OMP_CONTAINMENT_DENIED: governed containment unavailable; session remains read-only";
-export const OMP_CONTAINMENT_PROTOCOL = "paseo-session-sandbox-v1";
+export const OMP_CONTAINMENT_PROTOCOL = "paseo-session-sandbox-v2";
 
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 
@@ -31,6 +31,8 @@ export interface OmpContainmentEnvironment {
   PASEO_OMP_CONTAINMENT_PROFILE?: string;
   PASEO_OMP_CONTAINMENT_PROFILE_SHA256?: string;
   PASEO_OMP_CONTAINMENT_PROTOCOL?: string;
+  PASEO_OMP_EXTENSION_PATH?: string;
+  PASEO_OMP_EXTENSION_SHA256?: string;
 }
 
 function required(value: string | undefined, name: string): string {

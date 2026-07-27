@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import type { RuntimeAttestation } from "@getpaseo/protocol/authorization";
 
 import { createTestLogger } from "../test-utils/test-logger.js";
 import { createAgentAuthorizationLifecycle } from "./bootstrap.js";
@@ -17,6 +18,10 @@ const CONTAINMENT_ENVIRONMENT_KEYS = [
   "PASEO_OMP_CONTAINMENT_PROFILE",
   "PASEO_OMP_CONTAINMENT_PROFILE_SHA256",
   "PASEO_OMP_CONTAINMENT_PROTOCOL",
+  "PASEO_OMP_EXTENSION_PATH",
+  "PASEO_OMP_EXTENSION_SHA256",
+  "PASEO_RELEASE_IDENTITY_JSON",
+  "PASEO_EXTERNAL_RUNTIME_CAPSULE_SHA256",
 ] as const;
 
 const policy = {
@@ -40,8 +45,9 @@ const policy = {
         readonly_mode: "read-only",
       },
       omp: {
-        profiles: ["developer-default"],
+        profiles: ["developer-default", "review-readonly"],
         protocol: "omp-rpc-v17",
+        readonly_mode: "read-only",
       },
     },
     sandbox: { writable_provider: "omp" },
@@ -73,7 +79,22 @@ beforeEach(() => {
   process.env.PASEO_OMP_CONTAINMENT_PROFILE_SHA256 = createHash("sha256")
     .update(profileContents)
     .digest("hex");
-  process.env.PASEO_OMP_CONTAINMENT_PROTOCOL = "paseo-session-sandbox-v1";
+  process.env.PASEO_OMP_CONTAINMENT_PROTOCOL = "paseo-session-sandbox-v2";
+  process.env.PASEO_OMP_EXTENSION_PATH = "/controls/paseo-harness.ts";
+  process.env.PASEO_OMP_EXTENSION_SHA256 = "a".repeat(64);
+  process.env.PASEO_RELEASE_IDENTITY_JSON = JSON.stringify({
+    protocol: "paseo-harness-release-identity-v1",
+    paseoSourceRevision: "b".repeat(40),
+    securityManifestSha256: "a".repeat(64),
+    ompExecutablePath: "/opt/omp",
+    ompExecutableSha256: "a".repeat(64),
+    ompExtensionSha256: "a".repeat(64),
+    containmentLauncherSha256: process.env.PASEO_OMP_CONTAINMENT_LAUNCHER_SHA256,
+    macosContainmentProfileSha256: process.env.PASEO_OMP_CONTAINMENT_PROFILE_SHA256,
+    linuxContainmentProfileSha256: process.env.PASEO_OMP_CONTAINMENT_PROFILE_SHA256,
+    runtimeCapsuleInputSha256: "a".repeat(64),
+  });
+  process.env.PASEO_EXTERNAL_RUNTIME_CAPSULE_SHA256 = "c".repeat(64);
 });
 
 afterEach(() => {
@@ -89,18 +110,29 @@ afterEach(() => {
 });
 
 function createLifecycle(input: {
-  workspace: { cwd: string; archivedAt: string | null } | null;
+  workspace: {
+    workspaceId?: string;
+    cwd: string;
+    archivedAt: string | null;
+    rootIdentity?: {
+      workspaceId: string;
+      canonicalRoot: string;
+      device: string;
+      inode: string;
+    };
+  } | null;
   isGit?: boolean;
   isDirty?: boolean;
 }) {
   const registerEnvelope = vi.fn();
-  const getSnapshot = vi.fn(async () =>
-    ({
-      git: {
-        isGit: input.isGit ?? true,
-        isDirty: input.isDirty ?? true,
-      },
-    }) as never,
+  const getSnapshot = vi.fn(
+    async () =>
+      ({
+        git: {
+          isGit: input.isGit ?? true,
+          isDirty: input.isDirty ?? true,
+        },
+      }) as never,
   );
   const lifecycle = createAgentAuthorizationLifecycle({
     policy,
@@ -113,12 +145,65 @@ function createLifecycle(input: {
     workspaceRegistry: input.workspace
       ? {
           get: vi.fn(async () => input.workspace as never),
+          isWritableReady: () => true,
         }
       : null,
     workspaceGitService: { getSnapshot },
     logger,
+    daemonKeyInstallationId: "11111111-1111-4111-8111-111111111111",
+    getAuditHead: () => ({
+      installationId: "22222222-2222-4222-8222-222222222222",
+      segment: 1,
+      recordHash: "0".repeat(64),
+      sequence: 0,
+    }),
   });
   return { lifecycle, getSnapshot, registerEnvelope };
+}
+
+function currentAttestation(config: Record<string, unknown>): RuntimeAttestation {
+  return {
+    protocol: "paseo-session-sandbox-v2",
+    contained: true,
+    launcherDigest: process.env.PASEO_OMP_CONTAINMENT_LAUNCHER_SHA256 ?? null,
+    sandboxProfileDigest: process.env.PASEO_OMP_CONTAINMENT_PROFILE_SHA256 ?? null,
+    modelGatewayProtocol: "paseo-model-gateway-v1",
+    runtimeConfigDigest: createHash("sha256")
+      .update(canonicalizePolicyValue(config), "utf8")
+      .digest("hex"),
+    daemonKeyInstallationId: "11111111-1111-4111-8111-111111111111",
+    auditInstallationId: "22222222-2222-4222-8222-222222222222",
+    auditSegment: 1,
+    auditSequence: 0,
+    auditRecordHash: "0".repeat(64),
+    paseoSourceRevision: "b".repeat(40),
+    productContextInstallManifestSha256: "a".repeat(64),
+    ompExecutablePath: "/opt/omp",
+    ompExecutableSha256: "a".repeat(64),
+    ompExtensionSha256: "a".repeat(64),
+    runtimeCapsuleInputSha256: "a".repeat(64),
+    runtimeCapsuleSha256: "c".repeat(64),
+    leaseReceiptKeyId: null,
+    leaseReceiptSha256: null,
+    loopbackControlSha256: null,
+    loopback: null,
+  };
+}
+
+function currentManagedWorkspace() {
+  const cwd = realpathSync(process.cwd());
+  const metadata = statSync(cwd, { bigint: true });
+  return {
+    workspaceId: "workspace-1",
+    cwd,
+    archivedAt: null,
+    rootIdentity: {
+      workspaceId: "workspace-1",
+      canonicalRoot: cwd,
+      device: metadata.dev.toString(10),
+      inode: metadata.ino.toString(10),
+    },
+  };
 }
 
 describe("[UNIT] authorization launch lifecycle", () => {
@@ -186,6 +271,38 @@ describe("[UNIT] authorization launch lifecycle", () => {
     );
   });
 
+  test("keeps resumes read-only until their persisted runtime identity is current", async () => {
+    const { lifecycle, getSnapshot } = createLifecycle({
+      workspace: currentManagedWorkspace(),
+      isGit: true,
+      isDirty: false,
+    });
+    const legacyConfig = { provider: "omp" as const, cwd: process.cwd() };
+
+    await expect(
+      lifecycle.admitLaunch({
+        agentId: "agent-legacy",
+        config: legacyConfig,
+        workspaceId: "workspace-1",
+        resume: true,
+      }),
+    ).resolves.toBe("review-readonly");
+    expect(legacyConfig).toMatchObject({ modeId: "read-only" });
+    expect(getSnapshot).not.toHaveBeenCalled();
+
+    const currentConfig = { provider: "omp" as const, cwd: process.cwd() };
+    await expect(
+      lifecycle.admitLaunch({
+        agentId: "agent-current",
+        config: currentConfig,
+        workspaceId: "workspace-1",
+        persistedRuntimeAttestation: currentAttestation(currentConfig),
+        resume: true,
+      }),
+    ).resolves.toBe("developer-default");
+    expect(getSnapshot).toHaveBeenCalledOnce();
+  });
+
   test("preserves supported read-only provider admission without workspace containment", async () => {
     const { lifecycle, getSnapshot } = createLifecycle({ workspace: null });
     const config = {
@@ -203,7 +320,7 @@ describe("[UNIT] authorization launch lifecycle", () => {
         agentId: "agent-1",
         config,
       }),
-    ).resolves.toBeUndefined();
+    ).resolves.toBe("review-readonly");
     expect(getSnapshot).not.toHaveBeenCalled();
     expect(config).toMatchObject({
       modeId: "read-only",
@@ -212,6 +329,81 @@ describe("[UNIT] authorization launch lifecycle", () => {
       networkAccess: false,
       webSearch: false,
     });
+  });
+
+  test("persists a complete attestation before issuing a writable envelope", async () => {
+    const { lifecycle, registerEnvelope } = createLifecycle({
+      workspace: currentManagedWorkspace(),
+      isGit: true,
+      isDirty: false,
+    });
+    const persistRuntimeAttestation = vi.fn(async () => undefined);
+    const config = { provider: "omp" as const, cwd: process.cwd() };
+    const ports = Array.from({ length: 16 }, (_, index) => 30_000 + index);
+    const agent = {
+      id: "agent-1",
+      provider: "omp",
+      providerSessionGeneration: "33333333-3333-4333-8333-333333333333",
+      cwd: process.cwd(),
+      workspaceId: "workspace-1",
+      labels: {},
+      config,
+      session: {
+        id: "session-1",
+        verifiedLoopbackLease: {
+          protocol: "paseo-session-loopback-lease-receipt-v2",
+          receiptSha256: "1".repeat(64),
+          keyId: "2".repeat(64),
+          authorizationSessionId: "session-1",
+          leaseId: "55555555-5555-4555-8555-555555555555",
+          backend: "linux-private-namespace",
+          ports,
+          supervisorPid: 123,
+          supervisorStartIdentity: "start-1",
+          leaseGeneration: 1,
+          leaseDigest: "3".repeat(64),
+          loopbackControlSha256: "4".repeat(64),
+        },
+      },
+    };
+
+    await lifecycle.register(agent as never, {
+      requestedProfile: "developer-default",
+      persistRuntimeAttestation,
+    });
+
+    expect(persistRuntimeAttestation).toHaveBeenCalledOnce();
+    expect(persistRuntimeAttestation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        contained: true,
+        leaseReceiptKeyId: "2".repeat(64),
+        leaseReceiptSha256: "1".repeat(64),
+        loopbackControlSha256: "4".repeat(64),
+        loopback: expect.objectContaining({
+          authorizationSessionId: "session-1",
+          ports,
+        }),
+      }),
+    );
+    expect(persistRuntimeAttestation.mock.invocationCallOrder[0]).toBeLessThan(
+      registerEnvelope.mock.invocationCallOrder[0] ?? 0,
+    );
+    delete process.env.PASEO_RELEASE_IDENTITY_JSON;
+    delete process.env.PASEO_EXTERNAL_RUNTIME_CAPSULE_SHA256;
+    await expect(
+      lifecycle.register(
+        {
+          ...agent,
+          id: "agent-2",
+          session: { ...agent.session, id: "session-2" },
+        } as never,
+        {
+          requestedProfile: "developer-default",
+          persistRuntimeAttestation,
+        },
+      ),
+    ).rejects.toThrow("verified external runtime release identity");
+    expect(persistRuntimeAttestation).toHaveBeenCalledOnce();
   });
 
   test("binds the current runtime config digest into every registered envelope", async () => {

@@ -8505,7 +8505,10 @@ test("authorization lifecycle registers sessions before returning and revokes th
   const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, randomUUID(), {
     workspaceId: "workspace-1",
   });
-  expect(register).toHaveBeenCalledWith(expect.objectContaining({ id: agent.id }));
+  expect(register).toHaveBeenCalledWith(
+    expect.objectContaining({ id: agent.id }),
+    expect.objectContaining({ persistRuntimeAttestation: expect.any(Function) }),
+  );
 
   await manager.closeAgent(agent.id);
   expect(revoke).toHaveBeenCalledWith(agent.id);
@@ -8527,11 +8530,9 @@ test("authorization lifecycle registration failure closes and rejects the sessio
     },
   });
 
-  const creation = manager.createAgent(
-    { provider: "codex", cwd: workdir },
-    randomUUID(),
-    { workspaceId: "workspace-1" },
-  );
+  const creation = manager.createAgent({ provider: "codex", cwd: workdir }, randomUUID(), {
+    workspaceId: "workspace-1",
+  });
   await client.waitForCreationToStart();
   client.finishCreating();
 

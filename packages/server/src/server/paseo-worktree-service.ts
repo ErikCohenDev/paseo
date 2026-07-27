@@ -32,6 +32,7 @@ import type { FirstAgentContext } from "@getpaseo/protocol/messages";
 export interface CreatePaseoWorktreeInput extends CreateWorktreeCoreInput {
   projectId?: string;
   title?: string;
+  createdByAgentId?: string | null;
 }
 
 export interface CreatePaseoWorktreeResult {
@@ -92,6 +93,7 @@ export async function createPaseoWorktree(
       baseBranch: resolveIntentBaseBranch(createdWorktree.intent),
       title: input.title?.trim() || resolveFirstAgentPromptTitle(input.firstAgentContext),
       expectsInitialAgent: Boolean(input.firstAgentContext),
+      createdByAgentId: input.createdByAgentId,
     });
 
     deps.github.invalidate({ cwd: createdWorktree.worktree.worktreePath });

@@ -2,13 +2,9 @@ import { createHash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { findExecutable } from "../../../../executable-resolution/executable-resolution.js";
 
-import {
-  loadInstalledControlManifest,
-  resolveInstalledControl,
-} from "../installed-controls.js";
+import { loadInstalledControlManifest, resolveInstalledControl } from "../installed-controls.js";
 import { ContainedEgressRunner, type ContainedEgressControls } from "./contained-process.js";
 import { ContainedPackageInstallSandbox, PackageInstallBroker } from "./package-install.js";
-
 
 export interface InstalledEgressRuntime {
   packageInstallBroker: PackageInstallBroker;
@@ -20,20 +16,22 @@ function digest(contents: Uint8Array): string {
   return createHash("sha256").update(contents).digest("hex");
 }
 
-
 async function executableControls(
   launcher: { path: string; sha256: string },
   profile: { path: string; sha256: string },
   executableName: "git" | "npm",
 ): Promise<ContainedEgressControls> {
   const executablePath = await findExecutable(executableName);
-  if (!executablePath) throw new Error(`Required egress executable is unavailable: ${executableName}`);
+  if (!executablePath)
+    throw new Error(`Required egress executable is unavailable: ${executableName}`);
   const canonicalExecutable = await realpath(executablePath);
   const metadata = await lstat(canonicalExecutable);
   if (
     !metadata.isFile() ||
     metadata.isSymbolicLink() ||
-    (typeof process.getuid === "function" && metadata.uid !== 0 && metadata.uid !== process.getuid()) ||
+    (typeof process.getuid === "function" &&
+      metadata.uid !== 0 &&
+      metadata.uid !== process.getuid()) ||
     (metadata.mode & 0o022) !== 0 ||
     (metadata.mode & 0o100) === 0
   ) {
@@ -49,7 +47,9 @@ async function executableControls(
   };
 }
 
-export async function loadInstalledEgressRuntime(paseoHome: string): Promise<InstalledEgressRuntime | null> {
+export async function loadInstalledEgressRuntime(
+  paseoHome: string,
+): Promise<InstalledEgressRuntime | null> {
   if (process.platform !== "darwin" && process.platform !== "linux") return null;
   const installed = await loadInstalledControlManifest(paseoHome);
   if (!installed) return null;

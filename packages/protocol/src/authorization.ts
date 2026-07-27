@@ -7,9 +7,7 @@ export const AuthorizationTreatmentSchema = z.enum([
   "BROKER_ONLY",
   "DENY",
 ]);
-export const AuthorizationActionIdSchema = z
-  .string()
-  .regex(/^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$/);
+export const AuthorizationActionIdSchema = z.string().regex(/^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$/);
 
 export const AuthorizationResourceSchema = z
   .object({
@@ -21,14 +19,64 @@ export const AuthorizationResourceSchema = z
   })
   .strict();
 
+const DigestSchema = z.string().regex(/^[a-f0-9]{64}$/);
+
+export const RuntimeLoopbackAttestationSchema = z.discriminatedUnion("backend", [
+  z
+    .object({
+      backend: z.literal("macos-seatbelt-pf"),
+      authorizationSessionId: z.string().min(1),
+      leaseId: z.string().uuid(),
+      ports: z.array(z.number().int().min(1024).max(65535)).length(16),
+      supervisorPid: z.number().int().positive(),
+      supervisorStartIdentity: z.string().min(1),
+      leaseGeneration: z.number().int().positive(),
+      leaseDigest: DigestSchema,
+      loopbackControlSha256: DigestSchema,
+    })
+    .strict(),
+  z
+    .object({
+      backend: z.literal("linux-private-namespace"),
+      authorizationSessionId: z.string().min(1),
+      leaseId: z.string().uuid(),
+      ports: z.array(z.number().int().min(1024).max(65535)).length(16),
+      supervisorPid: z.number().int().positive(),
+      supervisorStartIdentity: z.string().min(1),
+      leaseGeneration: z.number().int().positive(),
+      leaseDigest: DigestSchema,
+      loopbackControlSha256: DigestSchema,
+    })
+    .strict(),
+]);
+
 export const RuntimeAttestationSchema = z
   .object({
-    protocol: z.literal("paseo-session-sandbox-v1"),
+    protocol: z.literal("paseo-session-sandbox-v2"),
     contained: z.boolean(),
-    launcherDigest: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
-    sandboxProfileDigest: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
+    launcherDigest: DigestSchema.nullable(),
+    sandboxProfileDigest: DigestSchema.nullable(),
     modelGatewayProtocol: z.literal("paseo-model-gateway-v1"),
-    runtimeConfigDigest: z.string().regex(/^[a-f0-9]{64}$/),
+    runtimeConfigDigest: DigestSchema,
+    daemonKeyInstallationId: z.string().uuid(),
+    auditInstallationId: z.string().uuid(),
+    auditSegment: z.number().int().positive(),
+    auditSequence: z.number().int().nonnegative(),
+    auditRecordHash: DigestSchema,
+    paseoSourceRevision: z
+      .string()
+      .regex(/^[a-f0-9]{40}$/)
+      .nullable(),
+    productContextInstallManifestSha256: DigestSchema.nullable(),
+    ompExecutablePath: z.string().min(1).nullable(),
+    ompExecutableSha256: DigestSchema.nullable(),
+    ompExtensionSha256: DigestSchema.nullable(),
+    runtimeCapsuleInputSha256: DigestSchema.nullable().optional(),
+    runtimeCapsuleSha256: DigestSchema.nullable().optional(),
+    leaseReceiptKeyId: DigestSchema.nullable(),
+    leaseReceiptSha256: DigestSchema.nullable(),
+    loopbackControlSha256: DigestSchema.nullable(),
+    loopback: RuntimeLoopbackAttestationSchema.nullable(),
   })
   .strict();
 
@@ -49,10 +97,12 @@ export const AuthorizationEnvelopeSchema = z
     policyDigest: z.string().regex(/^[a-f0-9]{64}$/),
     agentId: z.string().min(1),
     sessionId: z.string().min(1),
+    providerSessionGeneration: z.string().uuid().optional(),
     provider: z.string().min(1),
     protocol: z.string().min(1),
     profile: z.string().min(1),
     parentAgentId: z.string().min(1).nullable(),
+    rootQuotaEpochId: z.string().uuid().optional(),
     lineage: z.array(z.string().min(1)).min(1),
     workspaceId: z.string().min(1),
     workspaceRoot: z.string().min(1),
@@ -116,6 +166,7 @@ export const AuthorizationGrantSchema = z
 export type AuthorizationActionId = z.infer<typeof AuthorizationActionIdSchema>;
 export type AuthorizationResource = z.infer<typeof AuthorizationResourceSchema>;
 export type RuntimeAttestation = z.infer<typeof RuntimeAttestationSchema>;
+export type RuntimeLoopbackAttestation = z.infer<typeof RuntimeLoopbackAttestationSchema>;
 export type WorkspaceAttestation = z.infer<typeof WorkspaceAttestationSchema>;
 export type AuthorizationRiskTier = z.infer<typeof AuthorizationRiskTierSchema>;
 export type AuthorizationTreatment = z.infer<typeof AuthorizationTreatmentSchema>;

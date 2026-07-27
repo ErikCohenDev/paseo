@@ -6,11 +6,14 @@ import {
   reconcileWorkspacePlacement,
 } from "../../workspace-registry-model.js";
 import {
+  assertWorkspaceParentsAreDaemonOwned,
+  attestWorkspaceRoot,
   createPersistedWorkspaceRecord,
   type PersistedProjectRecord,
   type PersistedWorkspaceRecord,
   type ProjectRegistry,
   type WorkspaceRegistry,
+  workspaceFilesystemRoot,
 } from "../../workspace-registry.js";
 import type { WorkspaceGitService } from "../../workspace-git-service.js";
 import type { CreatePaseoWorktreeWorkflowResult } from "../../worktree-session.js";
@@ -43,6 +46,7 @@ export interface CreateWorktreeWorkspaceInput {
   baseBranch: string | null;
   title: string | null;
   expectsInitialAgent?: boolean;
+  createdByAgentId?: string | null;
 }
 
 export interface WorkspaceProvisioningService {
@@ -56,7 +60,7 @@ export interface WorkspaceProvisioningService {
     cwd: string,
     title?: string | null,
     projectId?: string,
-    context?: { expectsInitialAgent?: boolean },
+    context?: { expectsInitialAgent?: boolean; createdByAgentId?: string | null },
   ): Promise<PersistedWorkspaceRecord>;
   createWorkspaceForWorktree(
     input: CreateWorktreeWorkspaceInput,
@@ -91,6 +95,17 @@ export function createWorkspaceProvisioningService(deps: {
 }): WorkspaceProvisioningService {
   const { workspaceRegistry, projectRegistry, workspaceGitService, logger } = deps;
 
+  async function captureRootIdentity(
+    workspaceId: string,
+    rootPath: string,
+  ): Promise<PersistedWorkspaceRecord["rootIdentity"]> {
+    const identity = await attestWorkspaceRoot({ workspaceId, rootPath });
+    const activeIdentities = (await workspaceRegistry.list()).flatMap((workspace) =>
+      workspace.archivedAt === null && workspace.rootIdentity ? [workspace.rootIdentity] : [],
+    );
+    assertWorkspaceParentsAreDaemonOwned([...activeIdentities, identity]);
+    return identity;
+  }
   async function runInImportWorkspace<T>(
     input: ImportWorkspaceInput,
     operation: (workspace: PersistedWorkspaceRecord) => Promise<T>,
@@ -177,7 +192,7 @@ export function createWorkspaceProvisioningService(deps: {
     cwd: string,
     title?: string | null,
     projectId?: string,
-    context?: { expectsInitialAgent?: boolean },
+    context?: { expectsInitialAgent?: boolean; createdByAgentId?: string | null },
   ): Promise<PersistedWorkspaceRecord> {
     const normalizedCwd = resolve(cwd);
     const checkout = await workspaceGitService.getCheckout(normalizedCwd);
@@ -186,11 +201,23 @@ export function createWorkspaceProvisioningService(deps: {
       : // COMPAT(workspaceCreateMissingProjectId): added in v0.1.107, remove after 2027-01-15.
         await findOrCreateProjectForDirectory(normalizedCwd);
     const timestamp = new Date().toISOString();
+    const workspaceId = generateWorkspaceId();
+    const placement = initialWorkspacePlacement({
+      source: "checkout",
+      cwd: normalizedCwd,
+      checkout,
+    });
+    const rootIdentity = await captureRootIdentity(
+      workspaceId,
+      placement.worktreeRoot ?? placement.cwd,
+    );
     const workspace = createPersistedWorkspaceRecord({
-      workspaceId: generateWorkspaceId(),
+      workspaceId,
       projectId: project.projectId,
-      ...initialWorkspacePlacement({ source: "checkout", cwd: normalizedCwd, checkout }),
+      ...placement,
       title: title?.trim() || null,
+      createdByAgentId: context?.createdByAgentId,
+      rootIdentity,
       createdAt: timestamp,
       updatedAt: timestamp,
     });
@@ -211,8 +238,10 @@ export function createWorkspaceProvisioningService(deps: {
       repoRoot,
     });
     const timestamp = new Date().toISOString();
+    const workspaceId = generateWorkspaceId();
+    const rootIdentity = await captureRootIdentity(workspaceId, worktreeRoot);
     const workspace = createPersistedWorkspaceRecord({
-      workspaceId: generateWorkspaceId(),
+      workspaceId,
       projectId: project.projectId,
       ...initialWorkspacePlacement({
         source: "created_worktree",
@@ -223,6 +252,8 @@ export function createWorkspaceProvisioningService(deps: {
         mainRepoRoot: repoRoot,
       }),
       title: input.title,
+      createdByAgentId: input.createdByAgentId,
+      rootIdentity,
       createdAt: timestamp,
       updatedAt: timestamp,
     });
@@ -323,10 +354,17 @@ export function createWorkspaceProvisioningService(deps: {
         checkout,
         updatedAt: timestamp,
       });
-      next = {
+      const restored = {
         ...(placementUpdate?.workspace ?? workspace),
         archivedAt: null,
         updatedAt: timestamp,
+      };
+      next = {
+        ...restored,
+        rootIdentity: await captureRootIdentity(
+          restored.workspaceId,
+          workspaceFilesystemRoot(restored),
+        ),
       };
     }
     if (checkout && (project.archivedAt || workspace.archivedAt)) {

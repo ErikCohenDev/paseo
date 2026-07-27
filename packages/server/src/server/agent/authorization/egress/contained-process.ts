@@ -156,7 +156,9 @@ async function attestFile(
     throw new ContainedEgressDeniedError("Egress control file is not canonical");
   }
   if (
-    (typeof process.getuid === "function" && metadata.uid !== 0 && metadata.uid !== process.getuid()) ||
+    (typeof process.getuid === "function" &&
+      metadata.uid !== 0 &&
+      metadata.uid !== process.getuid()) ||
     (metadata.mode & 0o022) !== 0 ||
     (executable && (metadata.mode & 0o100) === 0)
   ) {
@@ -187,7 +189,9 @@ export class ContainedEgressRunner {
 
   async run(input: ContainedEgressRun): Promise<ContainedEgressResult> {
     if (process.platform !== "darwin" && process.platform !== "linux") {
-      throw new ContainedEgressDeniedError(`Unsupported egress containment platform: ${process.platform}`);
+      throw new ContainedEgressDeniedError(
+        `Unsupported egress containment platform: ${process.platform}`,
+      );
     }
     if (input.signal?.aborted) {
       throw input.signal.reason instanceof Error
@@ -225,7 +229,9 @@ export class ContainedEgressRunner {
           ? [
               "--proxy-port",
               String(endpoint.relayPort),
-              ...(endpoint.socketPath ? ["--proxy-socket", endpoint.socketPath] : ["--direct-proxy"]),
+              ...(endpoint.socketPath
+                ? ["--proxy-socket", endpoint.socketPath]
+                : ["--direct-proxy"]),
             ]
           : []),
         "--",
@@ -234,16 +240,19 @@ export class ContainedEgressRunner {
       ];
       return await this.spawn(launcherPath, args, {
         cwd: input.cwd,
-        env: safeEnvironment({
-          ...input.environment,
-          ...(endpoint
-            ? {
-                HTTP_PROXY: endpoint.proxyUrl,
-                HTTPS_PROXY: endpoint.proxyUrl,
-                NO_PROXY: "",
-              }
-            : {}),
-        }, input.mode),
+        env: safeEnvironment(
+          {
+            ...input.environment,
+            ...(endpoint
+              ? {
+                  HTTP_PROXY: endpoint.proxyUrl,
+                  HTTPS_PROXY: endpoint.proxyUrl,
+                  NO_PROXY: "",
+                }
+              : {}),
+          },
+          input.mode,
+        ),
         signal: input.signal,
         timeoutMs,
       });
@@ -309,7 +318,7 @@ export class ContainedEgressRunner {
       if (exit.code !== 0) {
         throw new ContainedEgressDeniedError(
           `Contained ${args[args.indexOf("--mode") + 1] ?? "egress"} process failed with ${
-            exit.code === null ? exit.signal ?? "unknown signal" : `exit ${exit.code}`
+            exit.code === null ? (exit.signal ?? "unknown signal") : `exit ${exit.code}`
           }`,
         );
       }

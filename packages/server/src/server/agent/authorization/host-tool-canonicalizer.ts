@@ -1,4 +1,7 @@
-import type { AuthorizationEnvelope, AuthorizationResource } from "@getpaseo/protocol/authorization";
+import type {
+  AuthorizationEnvelope,
+  AuthorizationResource,
+} from "@getpaseo/protocol/authorization";
 
 import type { TerminalManager } from "../../../terminal/terminal-manager.js";
 import type { ScheduleService } from "../../schedule/service.js";
@@ -6,6 +9,7 @@ import type { AuthorizationEngine } from "./engine.js";
 import type { CanonicalizedInvocation } from "./gateway.js";
 import type { GitPushBroker } from "./egress/git-push.js";
 import type { PackageInstallBroker } from "./egress/package-install.js";
+import type { WorkspaceRegistry } from "../../workspace-registry.js";
 import type { PublicReadBroker } from "./egress/public-read.js";
 import {
   canonicalizeAgentResource,
@@ -19,6 +23,7 @@ export interface HostToolCanonicalizerDependencies {
   engine: AuthorizationEngine;
   terminalManager?: TerminalManager | null;
   scheduleService?: ScheduleService | null;
+  workspaceRegistry?: Pick<WorkspaceRegistry, "get"> | null;
   publicReadBroker?: PublicReadBroker | null;
   packageInstallBroker?: PackageInstallBroker | null;
   gitPushBroker?: GitPushBroker | null;
@@ -67,7 +72,8 @@ async function canonicalizePathInput(
   caller: AuthorizationEnvelope,
   key: "cwd" | "path" | "repositoryPath" | "workspacePath" = "cwd",
 ): Promise<CanonicalizedInvocation> {
-  const requested = typeof input[key] === "string" && input[key].trim() ? input[key].trim() : caller.cwd;
+  const requested =
+    typeof input[key] === "string" && input[key].trim() ? input[key].trim() : caller.cwd;
   const resource = await canonicalizeFilesystemResource(caller, requested);
   return { value: { ...input, [key]: resource.canonicalId }, resource };
 }
@@ -134,7 +140,6 @@ async function canonicalizeAgentCreate(
   };
 }
 
-
 async function canonicalizeSchedule(
   input: Record<string, unknown>,
   caller: AuthorizationEnvelope,
@@ -164,8 +169,10 @@ async function canonicalizeSchedule(
   return unownedResource("schedule", id);
 }
 
+// eslint-disable-next-line complexity
 export async function canonicalizeHostToolInvocation(input: {
   canonicalizer: string;
+  toolName: string;
   value: unknown;
   caller: AuthorizationEnvelope;
   dependencies: HostToolCanonicalizerDependencies;
@@ -185,10 +192,7 @@ export async function canonicalizeHostToolInvocation(input: {
       if (value.sessionMode !== undefined) {
         return {
           value,
-          resource: unownedResource(
-            "agent.runtime-change",
-            requiredString(value, "agentId"),
-          ),
+          resource: unownedResource("agent.runtime-change", requiredString(value, "agentId")),
         };
       }
       return {
@@ -204,14 +208,29 @@ export async function canonicalizeHostToolInvocation(input: {
     case "terminal-list-v1":
       return canonicalizePathInput(value, caller);
     case "workspace-create-v1": {
-      const sourcePath = typeof value.path === "string" && value.path.trim() ? value.path.trim() : caller.workspaceRoot;
+      const sourcePath =
+        typeof value.path === "string" && value.path.trim()
+          ? value.path.trim()
+          : caller.workspaceRoot;
       const source = await canonicalizeFilesystemResource(caller, sourcePath);
+      const workspace = await dependencies.workspaceRegistry?.get(caller.workspaceId);
+      const canonicalValue =
+        typeof value.path === "string" ? { ...value, path: source.canonicalId } : value;
       return {
-        value: typeof value.path === "string" ? { ...value, path: source.canonicalId } : value,
+        value: canonicalValue,
+        ...(workspace
+          ? {
+              dispatchValue: {
+                ...canonicalValue,
+                sourceWorkspaceId: workspace.workspaceId,
+                rootIdentity: workspace.rootIdentity,
+              },
+            }
+          : {}),
         resource: {
           ...source,
           kind: "workspace.delegation",
-          scope: source.scope === "OWNED" ? "DELEGATED" : "UNOWNED",
+          scope: workspace && source.scope === "OWNED" ? "DELEGATED" : "UNOWNED",
         },
       };
     }
@@ -221,12 +240,26 @@ export async function canonicalizeHostToolInvocation(input: {
         typeof value.workspaceId === "string" && value.workspaceId.trim()
           ? value.workspaceId.trim()
           : caller.workspaceId;
+      const workspace = await dependencies.workspaceRegistry?.get(workspaceId);
+      if (!workspace) {
+        return {
+          value: { ...value, workspaceId },
+          resource: unownedResource("workspace", workspaceId),
+        };
+      }
       return {
         value: { ...value, workspaceId },
+        dispatchValue: {
+          ...value,
+          workspaceId: workspace.workspaceId,
+          rootIdentity: workspace.rootIdentity,
+        },
         resource: canonicalizeWorkspaceResource({
           caller,
           workspaceId,
-          ownerAgentId: caller.agentId,
+          createdByAgentId: workspace.createdByAgentId,
+          archivedAt: workspace.archivedAt,
+          operation: input.canonicalizer === "workspace-id-v1" ? "archive" : "rename",
         }),
       };
     }
@@ -272,7 +305,8 @@ export async function canonicalizeHostToolInvocation(input: {
       return { value: facts, resource };
     }
     case "package-install-v1": {
-      if (!dependencies.packageInstallBroker) throw new Error("Package-install broker is unavailable");
+      if (!dependencies.packageInstallBroker)
+        throw new Error("Package-install broker is unavailable");
       const ecosystem = requiredString(value, "ecosystem");
       if (ecosystem !== "npm") throw new Error("Unsupported package ecosystem");
       const facts = await dependencies.packageInstallBroker.canonicalize({
@@ -308,7 +342,10 @@ export async function canonicalizeHostToolInvocation(input: {
       const targetAgentId = requiredString(value, "agentId");
       const behavior = (value.response as { behavior?: unknown } | undefined)?.behavior;
       if (behavior !== "deny" || targetAgentId !== caller.agentId) {
-        return { value, resource: unownedResource("permission", requiredString(value, "requestId")) };
+        return {
+          value,
+          resource: unownedResource("permission", requiredString(value, "requestId")),
+        };
       }
       return {
         value,
@@ -329,6 +366,11 @@ export async function canonicalizeHostToolInvocation(input: {
     case "provider-inspect-v1":
     case "provider-list-v1":
       return { value, resource: callerResource(caller) };
+    case "unrouted-v1":
+      return {
+        value,
+        resource: unownedResource("unknown.host.tool", input.toolName),
+      };
     default:
       return {
         value,

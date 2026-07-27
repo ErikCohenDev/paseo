@@ -13,30 +13,20 @@ import {
 import type { AuthorizationAuditWriter } from "./audit-writer.js";
 import { AuthorizationEnvelopeRegistry } from "./envelope.js";
 import { AuthorizationGrantStore, type GrantBounds } from "./grant-store.js";
-import {
-  canonicalizePolicyValue,
-  type PermissionPolicyLoadResult,
-} from "./policy-loader.js";
-
-const EMERGENCY_READ_ONLY_ACTIONS = new Set([
-  "agent.inspect",
-  "permission.inspect.owned",
-  "schedule.inspect.owned",
-  "terminal.inspect.owned",
-  "workspace.inspect",
-]);
+import type { ChildReservation, LineageQuotaStore } from "./lineage-quota-store.js";
+import { resolveEmergencyHostRoute } from "./emergency-routes.js";
+import { canonicalizePolicyValue, type PermissionPolicyLoadResult } from "./policy-loader.js";
 
 export interface AuthorizationEvaluation {
   request: AuthorizationRequest;
   requestDigest: string;
   envelope: AuthorizationEnvelope | null;
   decision: AuthorizationDecision;
+  childHandlerStarted?: boolean;
+  childReservation?: ChildReservation;
 }
 
-function requestBindingDigest(
-  request: AuthorizationRequest,
-  policyDigest: string,
-): string {
+function requestBindingDigest(request: AuthorizationRequest, policyDigest: string): string {
   return createHash("sha256")
     .update(
       canonicalizePolicyValue({
@@ -66,15 +56,18 @@ export class AuthorizationEngine {
     audit: AuthorizationAuditWriter;
     grants?: AuthorizationGrantStore;
     now?: () => Date;
+    lineageQuotas?: LineageQuotaStore;
   }) {
     this.policy = input.policy;
     this.audit = input.audit;
     this.grants = input.grants ?? new AuthorizationGrantStore();
     this.now = input.now ?? (() => new Date());
+    this.lineageQuotas = input.lineageQuotas ?? null;
   }
 
   private readonly audit: AuthorizationAuditWriter;
   private readonly now: () => Date;
+  private readonly lineageQuotas: LineageQuotaStore | null;
 
   registerEnvelope(envelope: AuthorizationEnvelope): void {
     this.envelopes.register(envelope);
@@ -94,15 +87,16 @@ export class AuthorizationEngine {
   }
 
   resolveHostRoute(toolName: string): { action: string; canonicalizer: string } | null {
-    if (this.policy.status !== "ready") return null;
-    return this.policy.policy.host_routes[toolName] ?? null;
+    if (this.policy.status !== "ready") return resolveEmergencyHostRoute(toolName);
+    const route = this.policy.policy.host_routes[toolName];
+    return route?.action === undefined
+      ? null
+      : { action: route.action, canonicalizer: route.canonicalizer };
   }
 
-  getTaskGrantBounds(action: string): {
-    policyDigest: string;
-    ttlSeconds: number;
-    uses: number;
-  } | null {
+  getTaskGrantBounds(
+    action: string,
+  ): { policyDigest: string; ttlSeconds: number; uses: number } | null {
     if (this.policy.status !== "ready") return null;
     const rule = this.policy.policy.risk_rules[action];
     if (!rule || rule.tier !== "R2" || rule.treatment !== "TASK_GRANT") return null;
@@ -117,20 +111,26 @@ export class AuthorizationEngine {
     };
   }
 
-
-  revokeAgent(agentId: string): string[] {
+  async revokeAgent(agentId: string): Promise<string[]> {
     const revokedAgents = this.envelopes.revoke(agentId);
     for (const revokedAgentId of revokedAgents) this.grants.revokeAgent(revokedAgentId);
-    for (const [requestId, evaluation] of this.pendingEvaluations) {
-      if (revokedAgents.includes(evaluation.request.agentId)) {
-        this.pendingEvaluations.delete(requestId);
-      }
-    }
+    const evaluations = [...this.pendingEvaluations.values()].filter((evaluation) =>
+      revokedAgents.includes(evaluation.request.agentId),
+    );
+    await Promise.all(
+      evaluations.map(async (evaluation) => {
+        if (evaluation.childReservation && !evaluation.childHandlerStarted) {
+          await evaluation.childReservation.release();
+        }
+        this.pendingEvaluations.delete(evaluation.request.requestId);
+      }),
+    );
     return revokedAgents;
   }
 
-  reloadPolicy(policy: PermissionPolicyLoadResult): string[] {
+  async reloadPolicy(policy: PermissionPolicyLoadResult): Promise<string[]> {
     const affectedAgents = this.envelopes.list().map((envelope) => envelope.agentId);
+    await this.releaseUnstartedChildReservations();
     this.grants.revokeAll();
     this.pendingEvaluations.clear();
     this.envelopes.clear();
@@ -138,6 +138,17 @@ export class AuthorizationEngine {
     return affectedAgents;
   }
 
+  private requiresDurableAudit(action: string, riskTier: AuthorizationRiskTier): boolean {
+    return (
+      riskTier === "R2" ||
+      riskTier === "R3" ||
+      riskTier === "R4" ||
+      (this.policy.status === "ready" &&
+        this.policy.policy.audit_controls.durable_actions.includes(action))
+    );
+  }
+
+  // eslint-disable-next-line complexity
   async authorize(rawRequest: unknown): Promise<AuthorizationEvaluation> {
     const request = AuthorizationRequestSchema.parse(rawRequest);
     const envelope = this.envelopes.get(request.agentId) ?? null;
@@ -170,25 +181,55 @@ export class AuthorizationEngine {
       request.resource.protectionLevel === "GOLDEN"
     ) {
       decision = this.decision(requestDigest, "DENY", "golden-resource-permanent-deny", "R4");
+    } else if (
+      request.action === "unknown.host.tool" &&
+      request.resource.kind === "unknown.host.tool"
+    ) {
+      decision = this.decision(requestDigest, "DENY", "unknown-host-route", "R4");
     } else if (request.resource.scope === "UNOWNED") {
       decision = this.decision(requestDigest, "DENY", "resource-scope-denied", "R4");
     } else if (this.policy.status !== "ready") {
-      decision = EMERGENCY_READ_ONLY_ACTIONS.has(request.action)
-        ? this.decision(requestDigest, "ALLOW", "emergency-readonly", "R0")
-        : this.decision(requestDigest, "DENY", "policy-unavailable-readonly", "R4");
+      const emergency = resolveEmergencyHostRoute(request.toolName);
+      decision =
+        emergency !== null &&
+        emergency.action === request.action &&
+        (request.resource.scope === "OWNED" || request.resource.scope === "PUBLIC") &&
+        request.resource.protectionLevel === "STANDARD"
+          ? this.decision(requestDigest, "ALLOW", "emergency-readonly", "R0")
+          : this.decision(requestDigest, "DENY", "policy-unavailable-readonly", "R4");
     } else if (envelope.policyDigest !== this.policy.digest) {
       decision = this.decision(requestDigest, "DENY", "stale-policy-envelope", "R4");
     } else {
       decision = this.evaluateReadyPolicy(request, requestDigest, envelope);
     }
+    let childReservation: ChildReservation | undefined;
+    if (decision.outcome === "ALLOW" && request.action === "agent.create.child") {
+      if (!this.lineageQuotas || this.policy.status !== "ready") {
+        decision = this.decision(requestDigest, "DENY", "agent-lineage-quota-unavailable", "R1");
+      } else {
+        const reserved = await this.lineageQuotas.reserve({
+          requestId: request.requestId,
+          caller: envelope,
+          getActiveEnvelopes: () => this.envelopes.list(),
+          maxDepth: this.policy.policy.agent_lineage.max_depth,
+          maxLiveDescendants: this.policy.policy.agent_lineage.max_live_descendants,
+          maxDescendantsPerRootAgentEpoch:
+            this.policy.policy.agent_lineage.max_descendants_per_root_agent_epoch,
+        });
+        if ("denied" in reserved) {
+          decision = this.decision(requestDigest, "DENY", reserved.denied, "R1");
+        } else {
+          childReservation = reserved;
+        }
+      }
+    }
 
-    const riskTier = decision.riskTier;
     await this.audit.appendDecision({
       request,
       requestDigest,
       envelope,
       decision,
-      durable: riskTier === "R2" || riskTier === "R3" || riskTier === "R4",
+      durable: this.requiresDurableAudit(request.action, decision.riskTier),
     });
     if (
       decision.reasonCode === "task-grant-required" ||
@@ -203,7 +244,33 @@ export class AuthorizationEngine {
     } else {
       this.pendingEvaluations.delete(request.requestId);
     }
-    return { request, requestDigest, envelope, decision };
+    return { request, requestDigest, envelope, decision, childReservation };
+  }
+
+  markChildHandlerStarted(evaluation: AuthorizationEvaluation): void {
+    if (evaluation.childReservation) evaluation.childHandlerStarted = true;
+  }
+
+  async releaseUnstartedChildReservations(): Promise<void> {
+    const evaluations = [...this.pendingEvaluations.values()];
+    await Promise.all(
+      evaluations.map(async (evaluation) => {
+        if (!evaluation.childReservation || evaluation.childHandlerStarted) return;
+        await evaluation.childReservation.release();
+        this.pendingEvaluations.delete(evaluation.request.requestId);
+      }),
+    );
+  }
+
+  async commitChildReservation(
+    evaluation: AuthorizationEvaluation,
+    childAgentId: string,
+  ): Promise<void> {
+    await evaluation.childReservation?.commit(childAgentId);
+  }
+
+  async releaseChildReservation(evaluation: AuthorizationEvaluation): Promise<void> {
+    await evaluation.childReservation?.release();
   }
 
   async recordResult(
@@ -220,6 +287,7 @@ export class AuthorizationEngine {
       grantId: evaluation.decision.grantId,
       status,
       reasonCode,
+      durable: this.requiresDurableAudit(evaluation.request.action, evaluation.decision.riskTier),
     });
   }
 
@@ -242,7 +310,10 @@ export class AuthorizationEngine {
         ? this.policy.policy.grant_maxima.git_push_branch
         : this.policy.policy.grant_maxima.default_r2;
     const bounds = {
-      ttlSeconds: Math.min(input.requestedBounds?.ttlSeconds ?? ceiling.ttl_seconds, ceiling.ttl_seconds),
+      ttlSeconds: Math.min(
+        input.requestedBounds?.ttlSeconds ?? ceiling.ttl_seconds,
+        ceiling.ttl_seconds,
+      ),
       uses: Math.min(input.requestedBounds?.uses ?? ceiling.uses, ceiling.uses),
     };
     const grant = this.grants.issue({
@@ -273,7 +344,9 @@ export class AuthorizationEngine {
       throw new Error(`No pending capability request with id '${input.requestId}'`);
     }
     if (evaluation.request.agentId !== input.agentId) {
-      throw new Error(`Capability request '${input.requestId}' does not belong to agent ${input.agentId}`);
+      throw new Error(
+        `Capability request '${input.requestId}' does not belong to agent ${input.agentId}`,
+      );
     }
     try {
       if (input.behavior === "deny") {
@@ -289,7 +362,6 @@ export class AuthorizationEngine {
       this.pendingEvaluations.delete(input.requestId);
     }
   }
-
 
   private evaluateReadyPolicy(
     request: AuthorizationRequest,
@@ -308,7 +380,8 @@ export class AuthorizationEngine {
     }
     if (
       envelope.profile === "developer-default" &&
-      (!envelope.runtimeAttestation.contained || envelope.provider !== policy.sandbox.writable_provider)
+      (!envelope.runtimeAttestation.contained ||
+        envelope.provider !== policy.sandbox.writable_provider)
     ) {
       return this.decision(requestDigest, "DENY", "writable-provider-not-contained", "R4");
     }

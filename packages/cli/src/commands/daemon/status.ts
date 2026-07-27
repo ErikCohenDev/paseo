@@ -1,6 +1,13 @@
 import type { Command } from "commander";
 import { createRequire } from "node:module";
-import { getOrCreateServerId, findExecutable, execCommand } from "@getpaseo/server";
+import {
+  getOrCreateServerId,
+  findExecutable,
+  execCommand,
+  loadDaemonKeyInstallation,
+  loadDaemonKeyPair,
+  verifyAuthorizationAudit,
+} from "@getpaseo/server";
 import { connectToDaemon } from "../../utils/client.js";
 import type { CommandOptions, ListResult, OutputSchema } from "../../output/index.js";
 import { resolveLocalDaemonState, resolveTcpHostFromListen } from "./local-daemon.js";
@@ -34,6 +41,10 @@ interface DaemonStatus {
   desktopManaged: boolean;
   providers: ProviderBinaryStatus[];
   note?: string;
+  daemonKeyInstallationId: string | null;
+  auditInstallationId: string | null;
+  auditHead: { segment: number; sequence: number; recordHash: string } | null;
+  authorizationControlError: string | null;
 }
 
 interface StatusRow {
@@ -129,6 +140,15 @@ function toStatusRows(status: DaemonStatus): StatusRow[] {
     { key: "CLI Node", value: status.cliNode },
     { key: "CLI", value: status.cliVersion },
     { key: "Daemon Version", value: status.daemonVersion ?? "-" },
+    { key: "Daemon Key Installation", value: status.daemonKeyInstallationId ?? "-" },
+    { key: "Audit Installation", value: status.auditInstallationId ?? "-" },
+    {
+      key: "Audit Head",
+      value: status.auditHead
+        ? `${status.auditHead.segment}:${status.auditHead.sequence}:${status.auditHead.recordHash}`
+        : "-",
+    },
+    { key: "Authorization Control", value: status.authorizationControlError ?? "ready" },
   ];
 
   if (status.note) {
@@ -342,6 +362,36 @@ function formatRelayStatus(state: ReturnType<typeof resolveLocalDaemonState>): s
   return `${scheme}://${state.relayEndpoint}`;
 }
 
+async function resolveAuthorizationControl(home: string): Promise<{
+  daemonKeyInstallationId: string | null;
+  auditInstallationId: string | null;
+  auditHead: { segment: number; sequence: number; recordHash: string } | null;
+  authorizationControlError: string | null;
+}> {
+  try {
+    const key = loadDaemonKeyPair(home);
+    const keyInstallation = loadDaemonKeyInstallation(home, key);
+    const audit = await verifyAuthorizationAudit(home);
+    return {
+      daemonKeyInstallationId: keyInstallation.installationId,
+      auditInstallationId: audit.installation.installationId,
+      auditHead: {
+        segment: audit.head.segment,
+        sequence: audit.head.sequence,
+        recordHash: audit.head.recordHash,
+      },
+      authorizationControlError: null,
+    };
+  } catch (error) {
+    return {
+      daemonKeyInstallationId: null,
+      auditInstallationId: null,
+      auditHead: null,
+      authorizationControlError: shortenMessage(normalizeError(error)),
+    };
+  }
+}
+
 export type StatusResult = ListResult<StatusRow>;
 
 export async function runStatusCommand(
@@ -391,6 +441,7 @@ export async function runStatusCommand(
   }
 
   const providers = daemonProviders ?? (await checkProviderBinaries());
+  const authorizationControl = await resolveAuthorizationControl(state.home);
 
   const daemonStatus: DaemonStatus = {
     serverId,
@@ -410,6 +461,7 @@ export async function runStatusCommand(
     daemonVersion,
     desktopManaged: state.pidInfo?.desktopManaged === true,
     providers,
+    ...authorizationControl,
     note,
   };
 

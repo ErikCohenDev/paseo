@@ -14,7 +14,9 @@ export interface AgentPermissionDenialContext {
 const authenticatedHumanApprovalContexts = new WeakSet<HumanApprovalContext>();
 const authenticatedAgentDenialContexts = new WeakSet<AgentPermissionDenialContext>();
 
-export function createAuthenticatedHumanApprovalContext(connectionId: string): HumanApprovalContext {
+export function createAuthenticatedHumanApprovalContext(
+  connectionId: string,
+): HumanApprovalContext {
   if (!connectionId) {
     throw new Error("Authenticated human approval context requires a connection id");
   }
@@ -93,12 +95,7 @@ export async function respondToAgentPermission(
         approvalId: approvalContext.approvalId,
       }
     : { origin: "agent-socket" as const };
-  const result = await agentManager.respondToPermission(
-    agentId,
-    requestId,
-    response,
-    provenance,
-  );
+  const result = await agentManager.respondToPermission(agentId, requestId, response, provenance);
   logger.debug({ agentId }, `Permission response forwarded to agent ${agentId}`);
 
   if (result?.followUpPrompt) {
@@ -123,8 +120,6 @@ function isAuthenticatedAgentDenialContext(
   context: AgentPermissionDenialContext | null | undefined,
 ): context is AgentPermissionDenialContext {
   return (
-    typeof context === "object" &&
-    context !== null &&
-    authenticatedAgentDenialContexts.has(context)
+    typeof context === "object" && context !== null && authenticatedAgentDenialContexts.has(context)
   );
 }

@@ -73,10 +73,11 @@ import {
 } from "../lifecycle-command.js";
 import type { ForgeService } from "../../../services/forge-service.js";
 import type { WorkspaceGitService } from "../../workspace-git-service.js";
-import type {
-  PersistedWorkspaceRecord,
-  ProjectRegistry,
-  WorkspaceRegistry,
+import {
+  verifyWorkspaceRootIdentity,
+  type PersistedWorkspaceRecord,
+  type ProjectRegistry,
+  type WorkspaceRegistry,
 } from "../../workspace-registry.js";
 import { resolveWorktreeSourceCwd } from "../../workspace-source.js";
 import type { WorkspaceScriptsService } from "../../session/workspace-scripts/workspace-scripts-service.js";
@@ -121,12 +122,14 @@ export interface PaseoToolHostDependencies {
   listActiveWorkspaces?: ArchiveDependencies["listActiveWorkspaces"];
   archiveWorkspaceRecord?: ArchiveDependencies["archiveWorkspaceRecord"];
   emitWorkspaceUpdatesForWorkspaceIds?: ArchiveDependencies["emitWorkspaceUpdatesForWorkspaceIds"];
-  workspaceRegistry?: Pick<WorkspaceRegistry, "get" | "list" | "upsert">;
+  workspaceRegistry?: Pick<WorkspaceRegistry, "get" | "list" | "upsert"> &
+    Partial<Pick<WorkspaceRegistry, "update">>;
   projectRegistry?: Pick<ProjectRegistry, "get">;
   createDirectoryWorkspace?: (
     cwd: string,
     title?: string | null,
     projectId?: string,
+    context?: { createdByAgentId?: string | null },
   ) => Promise<PersistedWorkspaceRecord>;
   workspaceScripts?: Pick<WorkspaceScriptsService, "list" | "launch" | "stop">;
   markWorkspaceArchiving?: ArchiveDependencies["markWorkspaceArchiving"];
@@ -158,9 +161,7 @@ export interface PaseoToolHostDependencies {
   publicReadBroker?: PublicReadBroker;
   packageInstallBroker?: PackageInstallBroker | null;
   gitPushBroker?: GitPushBroker | null;
-  acquireGitPushCredential?: (
-    authorization: GitPushAuthorization,
-  ) => Promise<GitPushCredential>;
+  acquireGitPushCredential?: (authorization: GitPushAuthorization) => Promise<GitPushCredential>;
   logger: Logger;
 }
 
@@ -611,19 +612,20 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
     handler: (input: any, context: PaseoToolExecutionContext) => Promise<PaseoToolResult>,
   ) => {
     const engine = options.authorizationEngine;
-    if (
-      callerAgentId &&
-      (agentHiddenTools.has(name) || name.startsWith("browser_"))
-    ) {
+    const route = engine?.resolveHostRoute(name) ?? {
+      action: "unknown.host.tool",
+      canonicalizer: "unrouted-v1",
+    };
+    if (callerAgentId && (agentHiddenTools.has(name) || name.startsWith("browser_"))) {
       return;
     }
     if (authorizationGateway && engine && callerAgentId) {
-      const route = engine.resolveHostRoute(name);
-      if (!route) {
-        throw new Error(`Agent host tool ${name} has no authorization route`);
-      }
       authorizationGateway.register(name, {
         action: route.action,
+        requiresOpaqueDispatch:
+          route.canonicalizer === "workspace-create-v1" ||
+          route.canonicalizer === "workspace-id-v1" ||
+          route.canonicalizer === "workspace-rename-v1",
         canonicalize: (value: unknown) => {
           const caller = engine.getEnvelope(callerAgentId);
           if (!caller) {
@@ -631,12 +633,14 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
           }
           return canonicalizeHostToolInvocation({
             canonicalizer: route.canonicalizer,
+            toolName: name,
             value,
             caller,
             dependencies: {
               engine,
               terminalManager,
               scheduleService,
+              workspaceRegistry: options.workspaceRegistry,
               publicReadBroker,
               packageInstallBroker: options.packageInstallBroker,
               gitPushBroker: options.gitPushBroker,
@@ -654,9 +658,10 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
             throw new Error("Agent authorization context is unavailable");
           }
           const caller = engine.getEnvelope(callerAgentId);
+          const toolCallId = executionContext.toolCallId ?? randomUUID();
           const execution = await authorizationGateway.execute<PaseoToolResult>({
             toolName: name,
-            toolCallId: executionContext.toolCallId ?? randomUUID(),
+            toolCallId,
             rawInput: parsedInput,
             context: {
               agentId: callerAgentId,
@@ -664,7 +669,17 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
               workspaceId: caller?.workspaceId ?? "missing-workspace",
               cwd: caller?.cwd ?? process.cwd(),
             },
-            handle: (canonicalInput) => handler(canonicalInput, executionContext),
+            handle: (canonicalInput) =>
+              handler(canonicalInput, { ...executionContext, toolCallId }),
+            resolveChildAgentId:
+              route.action === "agent.create.child"
+                ? (value) => {
+                    const structured = value.structuredContent;
+                    if (!structured || typeof structured !== "object") return null;
+                    const agentId = (structured as Record<string, unknown>).agentId;
+                    return typeof agentId === "string" && agentId.length > 0 ? agentId : null;
+                  }
+                : undefined,
           });
           if (
             execution.decision.reasonCode === "task-grant-required" ||
@@ -906,11 +921,7 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
         type === "agent" ? `Heartbeat not found: ${id}` : `Schedule not found: ${id}`,
       );
     }
-    if (
-      callerAgentId &&
-      type === "new-agent" &&
-      schedule.createdByAgentId !== callerAgentId
-    ) {
+    if (callerAgentId && type === "new-agent" && schedule.createdByAgentId !== callerAgentId) {
       throw new Error(`Schedule ${id} does not belong to caller ${callerAgentId}`);
     }
     return schedule;
@@ -1342,9 +1353,20 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
       },
     },
     async ({ method, url }, context) => {
+      const envelope = callerAgentId
+        ? options.authorizationEngine?.getEnvelope(callerAgentId)
+        : null;
+      if (!envelope?.providerSessionGeneration || !context.toolCallId) {
+        throw new Error("Public read requires a durable provider-session identity");
+      }
       const result = await publicReadBroker.execute(
         { method, url },
-        { signal: context.signal },
+        {
+          signal: context.signal,
+          sessionId: envelope.sessionId,
+          providerSessionGeneration: envelope.providerSessionGeneration,
+          requestId: `${envelope.sessionId}:${context.toolCallId}`,
+        },
       );
       return {
         content: [],
@@ -1518,7 +1540,9 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
         if (!options.createDirectoryWorkspace) {
           throw new Error("Workspace provisioning is not configured");
         }
-        workspace = await options.createDirectoryWorkspace(cwd, title, projectId);
+        workspace = await options.createDirectoryWorkspace(cwd, title, projectId, {
+          createdByAgentId: callerAgentId ?? null,
+        });
       } else {
         let cwd =
           path !== undefined || !projectId ? resolveScopedCwd(path, { required: true }) : null;
@@ -1549,6 +1573,7 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
             ...(worktreeSlug ? { worktreeSlug } : {}),
             ...worktreeTarget,
             ...(title ? { title } : {}),
+            ...(callerAgentId ? { createdByAgentId: callerAgentId } : {}),
           },
         );
         if (!result.ok) {
@@ -1582,7 +1607,8 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
           (workspace) =>
             !callerAgentId ||
             workspace.workspaceId ===
-              options.authorizationEngine?.getEnvelope(callerAgentId)?.workspaceId,
+              options.authorizationEngine?.getEnvelope(callerAgentId)?.workspaceId ||
+            workspace.createdByAgentId === callerAgentId,
         )
         .map(toWorkspaceAutomationSummary);
       return {
@@ -1612,6 +1638,13 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
         { listActiveWorkspaces: options.listActiveWorkspaces },
         workspaceId,
       );
+      if (authorizationGateway) {
+        const registeredWorkspace = await options.workspaceRegistry?.get(workspace.workspaceId);
+        if (!registeredWorkspace || registeredWorkspace.archivedAt) {
+          throw new Error(`Workspace not found: ${workspace.workspaceId}`);
+        }
+        await verifyWorkspaceRootIdentity(registeredWorkspace);
+      }
       const result = await archiveByScope(
         archiveWorktreeDependencies(options, {
           agentManager,
@@ -1733,6 +1766,12 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
         }
       } catch (error) {
         childLogger.error({ err: error, agentId: snapshot.id }, "Failed to run initial prompt");
+        if (error && typeof error === "object") {
+          Object.defineProperty(error, "paseoChildAgentId", {
+            value: snapshot.id,
+            enumerable: false,
+          });
+        }
         throw error;
       }
 
@@ -2451,19 +2490,29 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
       }
 
       const workspaceId = resolveWorkspaceIdForRename(requestedWorkspaceId);
-      const existing = await options.workspaceRegistry.get(workspaceId);
-      if (!existing) {
-        throw new Error(`Workspace ${workspaceId} not found`);
+      let updated: PersistedWorkspaceRecord | null;
+      if (options.workspaceRegistry.update) {
+        updated = await options.workspaceRegistry.update(workspaceId, (existing) => {
+          if (existing.archivedAt) {
+            throw new Error(`Workspace ${workspaceId} is archived`);
+          }
+          return {
+            ...existing,
+            title,
+            updatedAt: new Date().toISOString(),
+          };
+        });
+      } else {
+        if (authorizationGateway) {
+          throw new Error("Transactional workspace registry is required for agent rename");
+        }
+        const existing = await options.workspaceRegistry.get(workspaceId);
+        if (!existing) throw new Error(`Workspace ${workspaceId} not found`);
+        if (existing.archivedAt) throw new Error(`Workspace ${workspaceId} is archived`);
+        updated = { ...existing, title, updatedAt: new Date().toISOString() };
+        await options.workspaceRegistry.upsert(updated);
       }
-      if (existing.archivedAt) {
-        throw new Error(`Workspace ${workspaceId} is archived`);
-      }
-
-      await options.workspaceRegistry.upsert({
-        ...existing,
-        title,
-        updatedAt: new Date().toISOString(),
-      });
+      if (!updated) throw new Error(`Workspace ${workspaceId} not found`);
       await options.emitWorkspaceUpdatesForWorkspaceIds([workspaceId]);
 
       return {
@@ -2589,9 +2638,7 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
               ),
             )
           ).flat()
-        : (
-            await terminalManager.getTerminals(resolveScopedCwd(cwd, { required: true }))
-          )
+        : (await terminalManager.getTerminals(resolveScopedCwd(cwd, { required: true })))
             .filter((terminal) => !callerAgentId || terminal.ownerAgentId === callerAgentId)
             .map((terminal) => ({
               id: terminal.id,

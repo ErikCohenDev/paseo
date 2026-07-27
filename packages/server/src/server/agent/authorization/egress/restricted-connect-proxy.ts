@@ -75,7 +75,9 @@ function canonicalDestination(rawOrigin: string): URL {
 function requestedDestination(authority: string): URL | null {
   try {
     const url = new URL(`https://${authority}`);
-    return url.username || url.password || url.pathname !== "/" || url.search || url.hash ? null : url;
+    return url.username || url.password || url.pathname !== "/" || url.search || url.hash
+      ? null
+      : url;
   } catch {
     return null;
   }
@@ -98,7 +100,9 @@ export class RestrictedConnectProxy {
     this.destination = canonicalDestination(options.destinationOrigin);
     this.platform = options.platform ?? process.platform;
     if (this.platform !== "darwin" && this.platform !== "linux") {
-      throw new RestrictedConnectProxyDeniedError(`Unsupported restricted proxy platform: ${this.platform}`);
+      throw new RestrictedConnectProxyDeniedError(
+        `Unsupported restricted proxy platform: ${this.platform}`,
+      );
     }
     this.idleTimeoutMs = requirePositiveInteger(
       "idleTimeoutMs",
@@ -137,7 +141,9 @@ export class RestrictedConnectProxy {
     if (this.platform === "linux") {
       if (!this.socketDirectory) {
         await this.close();
-        throw new RestrictedConnectProxyDeniedError("Linux restricted proxy socket directory is unavailable");
+        throw new RestrictedConnectProxyDeniedError(
+          "Linux restricted proxy socket directory is unavailable",
+        );
       }
       const socketPath = join(this.socketDirectory, "egress-proxy.sock");
       await rm(socketPath, { force: true });
@@ -218,7 +224,11 @@ export class RestrictedConnectProxy {
       const headerEnd = buffered.indexOf("\r\n\r\n");
       if (headerEnd < 0) return;
       client.off("data", onData);
-      this.openTunnel(client, buffered.subarray(0, headerEnd).toString("latin1"), buffered.subarray(headerEnd + 4));
+      this.openTunnel(
+        client,
+        buffered.subarray(0, headerEnd).toString("latin1"),
+        buffered.subarray(headerEnd + 4),
+      );
     };
     client.on("data", onData);
   }
@@ -231,7 +241,9 @@ export class RestrictedConnectProxy {
       const separator = line.indexOf(":");
       if (separator <= 0) return true;
       const name = line.slice(0, separator).trim().toLowerCase();
-      return name === "proxy-authorization" || name === "transfer-encoding" || name === "content-length";
+      return (
+        name === "proxy-authorization" || name === "transfer-encoding" || name === "content-length"
+      );
     });
     if (
       method !== "CONNECT" ||

@@ -10,6 +10,21 @@ export {
   type PersistedConfig,
 } from "./persisted-config.js";
 export { hashDaemonPassword, isBearerTokenValid } from "./auth.js";
+export {
+  recoverLineageQuota,
+  type LineageQuotaRecoveryResult,
+} from "./agent/authorization/lineage-quota-recovery.js";
+export { loadDaemonKeyPair, loadOrCreateDaemonKeyPair } from "./daemon-keypair.js";
+export {
+  initializeDaemonKeyInstallation,
+  loadDaemonKeyInstallation,
+  type DaemonKeyInstallationRecord,
+} from "./daemon-key-installation.js";
+export {
+  initializeAuthorizationAudit,
+  recoverAuthorizationAudit,
+  verifyAuthorizationAudit,
+} from "./agent/authorization/audit-recovery.js";
 export { generateLocalPairingOffer, type LocalPairingOffer } from "./pairing-offer.js";
 export {
   ConnectionOfferSchema,

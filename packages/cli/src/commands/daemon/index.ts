@@ -6,6 +6,7 @@ import { runRestartCommand } from "./restart.js";
 import { runSetPasswordCommand } from "./set-password.js";
 import { pairCommand } from "./pair.js";
 import { withOutput } from "../../output/index.js";
+import { runDaemonKeyInitCommand } from "./key-init.js";
 import { addJsonOption } from "../../utils/command-options.js";
 
 function resolveHostnamesOption(hostnames: unknown, allowedHosts: unknown): string | undefined {
@@ -70,6 +71,14 @@ export function createDaemonCommand(): Command {
   )
     .option("--home <path>", "Paseo home directory (default: ~/.paseo)")
     .action(withOutput(runSetPasswordCommand));
+
+  daemon
+    .command("key")
+    .description("Manage the daemon identity key")
+    .command("init")
+    .description("Initialize or adopt the daemon key while the daemon is stopped")
+    .option("--home <path>", "Paseo home directory (default: ~/.paseo)")
+    .action(runDaemonKeyInitCommand);
 
   return daemon;
 }

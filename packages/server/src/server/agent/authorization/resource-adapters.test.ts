@@ -9,6 +9,7 @@ import {
   canonicalizeAgentResource,
   canonicalizeFilesystemResource,
   canonicalizePublicUrl,
+  canonicalizeWorkspaceResource,
 } from "./resource-adapters.js";
 
 const DIGEST = "0".repeat(64);
@@ -34,12 +35,17 @@ function envelope(input: {
     cwd: input.workspaceRoot,
     allowedActions: ["agent.inspect"],
     runtimeAttestation: {
-      protocol: "paseo-session-sandbox-v1",
+      protocol: "paseo-session-sandbox-v2",
       contained: true,
       launcherDigest: DIGEST,
       sandboxProfileDigest: DIGEST,
       modelGatewayProtocol: "paseo-model-gateway-v1",
       runtimeConfigDigest: DIGEST,
+      daemonKeyInstallationId: "11111111-1111-4111-8111-111111111111",
+      auditInstallationId: "22222222-2222-4222-8222-222222222222",
+      auditSegment: 1,
+      auditSequence: 0,
+      auditRecordHash: DIGEST,
     },
     workspaceAttestation: {
       managed: true,
@@ -53,18 +59,58 @@ function envelope(input: {
 describe("authorization resource adapters", () => {
   it("treats descendants as owned but ancestors and siblings as unowned", async () => {
     const root = await mkdtemp(join(tmpdir(), "paseo-resource-"));
-    const parent = envelope({ agentId: "parent", workspaceId: "w1", workspaceRoot: root, lineage: ["parent"] });
+    const parent = envelope({
+      agentId: "parent",
+      workspaceId: "w1",
+      workspaceRoot: root,
+      lineage: ["parent"],
+    });
     const child = envelope({
       agentId: "child",
       workspaceId: "w1",
       workspaceRoot: root,
       lineage: ["parent", "child"],
     });
-    const sibling = envelope({ agentId: "sibling", workspaceId: "w2", workspaceRoot: root, lineage: ["sibling"] });
+    const sibling = envelope({
+      agentId: "sibling",
+      workspaceId: "w2",
+      workspaceRoot: root,
+      lineage: ["sibling"],
+    });
 
     expect(canonicalizeAgentResource(parent, child).scope).toBe("OWNED");
     expect(canonicalizeAgentResource(child, parent).scope).toBe("UNOWNED");
     expect(canonicalizeAgentResource(parent, sibling).scope).toBe("UNOWNED");
+  });
+
+  it("owns only the current or caller-created active workspace for each operation", () => {
+    const caller = envelope({
+      agentId: "parent",
+      workspaceId: "current",
+      workspaceRoot: "/workspace",
+      lineage: ["parent"],
+    });
+    const scope = (
+      workspaceId: string,
+      createdByAgentId: string | null,
+      archivedAt: string | null,
+      operation: "archive" | "rename",
+    ) =>
+      canonicalizeWorkspaceResource({
+        caller,
+        workspaceId,
+        createdByAgentId,
+        archivedAt,
+        operation,
+      }).scope;
+
+    expect(scope("current", null, null, "rename")).toBe("OWNED");
+    expect(scope("current", "parent", null, "archive")).toBe("UNOWNED");
+    expect(scope("child", "parent", null, "rename")).toBe("OWNED");
+    expect(scope("child", "parent", null, "archive")).toBe("OWNED");
+    expect(scope("legacy", null, null, "rename")).toBe("UNOWNED");
+    expect(scope("foreign", "other", null, "archive")).toBe("UNOWNED");
+    expect(scope("child", "parent", "2026-07-26T00:00:00.000Z", "rename")).toBe("UNOWNED");
   });
 
   it("resolves symlinks before deciding workspace containment", async () => {
@@ -75,7 +121,12 @@ describe("authorization resource adapters", () => {
     await mkdir(join(root, "nested"));
     await symlink(outsideFile, join(root, "nested", "escape"));
     const canonicalOutsideFile = await realpath(outsideFile);
-    const caller = envelope({ agentId: "agent", workspaceId: "w", workspaceRoot: root, lineage: ["agent"] });
+    const caller = envelope({
+      agentId: "agent",
+      workspaceId: "w",
+      workspaceRoot: root,
+      lineage: ["agent"],
+    });
 
     await expect(canonicalizeFilesystemResource(caller, "nested/escape")).resolves.toMatchObject({
       canonicalId: canonicalOutsideFile,

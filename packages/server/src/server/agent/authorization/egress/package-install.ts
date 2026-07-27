@@ -145,7 +145,9 @@ async function requireAbsent(path: string, description: string): Promise<void> {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
     throw new PackageInstallDeniedError(`Cannot verify absence of ${description}`);
   }
-  throw new PackageInstallDeniedError(`${description} is not bound by this package-install authorization`);
+  throw new PackageInstallDeniedError(
+    `${description} is not bound by this package-install authorization`,
+  );
 }
 
 function parseJsonObject(contents: Uint8Array, description: string): Record<string, unknown> {
@@ -164,11 +166,16 @@ function parseJsonObject(contents: Uint8Array, description: string): Record<stri
 function validateManifest(manifest: Uint8Array): void {
   const parsed = parseJsonObject(manifest, "npm manifest");
   if (parsed.workspaces !== undefined) {
-    throw new PackageInstallDeniedError("npm workspaces require manifest-set authorization and are unavailable in v1");
+    throw new PackageInstallDeniedError(
+      "npm workspaces require manifest-set authorization and are unavailable in v1",
+    );
   }
 }
 
-function validateLockfileRegistry(lockfile: Uint8Array, registry: { url: string; origin: string }): void {
+function validateLockfileRegistry(
+  lockfile: Uint8Array,
+  registry: { url: string; origin: string },
+): void {
   const parsed = parseJsonObject(lockfile, "npm lockfile");
   if (parsed.lockfileVersion !== 2 && parsed.lockfileVersion !== 3) {
     throw new PackageInstallDeniedError("npm lockfile version is unsupported");
@@ -184,7 +191,9 @@ function validateLockfileRegistry(lockfile: Uint8Array, registry: { url: string;
         }
         const record = value as Record<string, unknown>;
         if (record.link === true) {
-          throw new PackageInstallDeniedError("npm lockfile contains an unsupported workspace link");
+          throw new PackageInstallDeniedError(
+            "npm lockfile contains an unsupported workspace link",
+          );
         }
         let resolved: URL;
         try {
@@ -202,7 +211,9 @@ function validateLockfileRegistry(lockfile: Uint8Array, registry: { url: string;
           throw new PackageInstallDeniedError("npm lockfile contains a non-registry package");
         }
         if (typeof record.integrity !== "string" || !STRONG_SRI_PATTERN.test(record.integrity)) {
-          throw new PackageInstallDeniedError("npm lockfile package has no strong integrity binding");
+          throw new PackageInstallDeniedError(
+            "npm lockfile package has no strong integrity binding",
+          );
         }
       } else {
         pending.push(child);
@@ -218,7 +229,9 @@ async function readCanonicalFacts(
     throw new PackageInstallDeniedError("Unsupported package ecosystem");
   }
   if ((authorization.lifecycleScripts ?? "disabled") !== "disabled") {
-    throw new PackageInstallDeniedError("Lifecycle scripts are unavailable in the v1 package-install broker");
+    throw new PackageInstallDeniedError(
+      "Lifecycle scripts are unavailable in the v1 package-install broker",
+    );
   }
   const expectedWorkspace = resolve(authorization.workspacePath);
   const workspacePath = await realpath(expectedWorkspace).catch(() => {
@@ -243,7 +256,9 @@ async function readCanonicalFacts(
     }),
   ]);
   if (canonicalManifest !== manifestPath || canonicalLockfile !== lockfilePath) {
-    throw new PackageInstallDeniedError("Package manifest or lockfile is not a canonical workspace file");
+    throw new PackageInstallDeniedError(
+      "Package manifest or lockfile is not a canonical workspace file",
+    );
   }
 
   const [manifest, lockfile] = await Promise.all([
@@ -280,7 +295,9 @@ async function validateInstalledTree(root: string): Promise<void> {
     throw new PackageInstallDeniedError("Contained npm install produced no node_modules tree");
   });
   if (canonicalRoot !== root) {
-    throw new PackageInstallDeniedError("Contained npm install produced a non-canonical node_modules tree");
+    throw new PackageInstallDeniedError(
+      "Contained npm install produced a non-canonical node_modules tree",
+    );
   }
   let entries = 0;
   let bytes = 0;
@@ -307,10 +324,14 @@ async function validateInstalledTree(root: string): Promise<void> {
           throw new PackageInstallDeniedError("Installed package tree contains a broken symlink");
         });
         if (target !== root && !target.startsWith(`${root}/`)) {
-          throw new PackageInstallDeniedError("Installed package tree contains an escaping symlink");
+          throw new PackageInstallDeniedError(
+            "Installed package tree contains an escaping symlink",
+          );
         }
       } else {
-        throw new PackageInstallDeniedError("Installed package tree contains an unsupported file type");
+        throw new PackageInstallDeniedError(
+          "Installed package tree contains an unsupported file type",
+        );
       }
     }
   }
@@ -323,7 +344,9 @@ export class PackageInstallBroker {
     }
   }
 
-  async canonicalize(authorization: PackageInstallAuthorization): Promise<PackageInstallCanonicalFacts> {
+  async canonicalize(
+    authorization: PackageInstallAuthorization,
+  ): Promise<PackageInstallCanonicalFacts> {
     return await readCanonicalFacts(authorization);
   }
 
@@ -334,11 +357,18 @@ export class PackageInstallBroker {
     const expectedManifestDigest = requireDigest("manifestDigest", authorization.manifestDigest);
     const expectedLockfileDigest = requireDigest("lockfileDigest", authorization.lockfileDigest);
     const facts = await readCanonicalFacts(authorization);
-    if (facts.manifestDigest !== expectedManifestDigest || facts.lockfileDigest !== expectedLockfileDigest) {
-      throw new PackageInstallDeniedError("Package manifest or lockfile changed after authorization");
+    if (
+      facts.manifestDigest !== expectedManifestDigest ||
+      facts.lockfileDigest !== expectedLockfileDigest
+    ) {
+      throw new PackageInstallDeniedError(
+        "Package manifest or lockfile changed after authorization",
+      );
     }
 
-    const stateDirectory = await mkdtemp(join(dirname(facts.workspacePath), ".paseo-package-install-"));
+    const stateDirectory = await mkdtemp(
+      join(dirname(facts.workspacePath), ".paseo-package-install-"),
+    );
     const stagedWorkspace = join(stateDirectory, "workspace");
     const homeDirectory = join(stateDirectory, "home");
     const userConfig = join(stateDirectory, "npmrc");
@@ -359,11 +389,16 @@ export class PackageInstallBroker {
         readFile(facts.lockfilePath),
       ]);
       if (digest(manifest) !== facts.manifestDigest || digest(lockfile) !== facts.lockfileDigest) {
-        throw new PackageInstallDeniedError("Package manifest or lockfile changed during snapshot creation");
+        throw new PackageInstallDeniedError(
+          "Package manifest or lockfile changed during snapshot creation",
+        );
       }
       await Promise.all([
         writeFile(join(stagedWorkspace, "package.json"), manifest, { mode: 0o600, flag: "wx" }),
-        writeFile(join(stagedWorkspace, "package-lock.json"), lockfile, { mode: 0o600, flag: "wx" }),
+        writeFile(join(stagedWorkspace, "package-lock.json"), lockfile, {
+          mode: 0o600,
+          flag: "wx",
+        }),
       ]);
 
       const environment: Record<string, string> = {
@@ -382,14 +417,7 @@ export class PackageInstallBroker {
       };
       await this.sandbox.run({
         executable: "npm",
-        argv: [
-          "ci",
-          "--registry",
-          facts.registry,
-          "--no-audit",
-          "--no-fund",
-          "--ignore-scripts",
-        ],
+        argv: ["ci", "--registry", facts.registry, "--no-audit", "--no-fund", "--ignore-scripts"],
         cwd: stagedWorkspace,
         stateRoot: stateDirectory,
         environment,

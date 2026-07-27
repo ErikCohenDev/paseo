@@ -13,6 +13,7 @@ import {
 import type {
   AuthorizationDecision,
   AuthorizationRequest,
+  RuntimeAttestation,
 } from "@getpaseo/protocol/authorization";
 import type { Logger } from "pino";
 import { z } from "zod";
@@ -252,15 +253,24 @@ export interface AgentAuthorizationLaunchInput {
   workspaceId?: string;
   labels?: Record<string, string>;
   requestedProfile?: "developer-default" | "review-readonly";
+  persistedRuntimeAttestation?: RuntimeAttestation;
+  resume?: boolean;
 }
 
 export interface AgentAuthorizationLifecycle {
-  admitLaunch(input: AgentAuthorizationLaunchInput): Promise<void>;
+  admitLaunch(
+    input: AgentAuthorizationLaunchInput,
+  ): Promise<"developer-default" | "review-readonly" | void>;
   register(
     agent: ManagedAgent,
-    input?: Pick<AgentAuthorizationLaunchInput, "requestedProfile">,
+    input?: Pick<AgentAuthorizationLaunchInput, "requestedProfile"> & {
+      persistRuntimeAttestation?: (attestation: RuntimeAttestation) => Promise<void>;
+    },
   ): Promise<void>;
-  revoke(agentId: string): void;
+  revoke(agentId: string): void | Promise<void>;
+  releaseSessionUsage?(sessionId: string, providerSessionGeneration: string): Promise<void>;
+  compactArchivedEpoch?(rootQuotaEpochId: string): Promise<void>;
+  resolveRootQuotaEpochId?(labels?: Record<string, string>): string | undefined;
   respondToCapabilityPermission(input: {
     agentId: string;
     requestId: string;
@@ -287,6 +297,7 @@ export interface AgentManagerOptions {
   rescueTimeouts?: AgentManagerRescueTimeouts;
   logger: Logger;
   authorizationLifecycle?: AgentAuthorizationLifecycle;
+  trustedLaunchEnvironment?: Readonly<Record<string, string>>;
 }
 
 export interface WaitForAgentOptions {
@@ -335,6 +346,8 @@ interface HandleStreamEventOptions {
 interface ManagedAgentBase {
   id: string;
   provider: AgentProvider;
+  providerSessionGeneration?: string;
+  rootQuotaEpochId?: string;
   cwd: string;
   /**
    * Workspace this agent belongs to, stamped at creation. Independent of cwd:
@@ -345,6 +358,7 @@ interface ManagedAgentBase {
   owner?: AgentOwner;
   capabilities: AgentCapabilityFlags;
   config: AgentSessionConfig;
+  runtimeAttestation?: RuntimeAttestation;
   runtimeInfo?: AgentRuntimeInfo;
   createdAt: Date;
   updatedAt: Date;
@@ -631,8 +645,10 @@ export class AgentManager {
   private logger: Logger;
   private readonly rescueTimeouts: Required<AgentManagerRescueTimeouts>;
   private readonly authorizationLifecycle: AgentAuthorizationLifecycle | null;
+  private readonly trustedLaunchEnvironment: Readonly<Record<string, string>>;
   private acceptingAgentRegistrations = true;
 
+  // eslint-disable-next-line complexity
   constructor(options: AgentManagerOptions) {
     this.idFactory = options?.idFactory ?? (() => randomUUID());
     this.registry = options?.registry;
@@ -642,6 +658,7 @@ export class AgentManager {
     this.mcpBaseUrl = options?.mcpBaseUrl ?? null;
     this.mcpAuthToken = options?.mcpAuthToken ?? null;
     this.authorizationLifecycle = options.authorizationLifecycle ?? null;
+    this.trustedLaunchEnvironment = { ...options.trustedLaunchEnvironment };
     this.configurePaseoTools(options);
     this.appendSystemPrompt = options.appendSystemPrompt ?? "";
     this.logger = options.logger.child({ module: "agent", component: "agent-manager" });
@@ -1095,7 +1112,7 @@ export class AgentManager {
     const resolvedAgentId = validateAgentId(agentId ?? this.idFactory(), "createAgent");
     await this.deleteAgentState(resolvedAgentId);
     this.requireEnabledProvider(config.provider);
-    await this.authorizationLifecycle?.admitLaunch({
+    const admittedProfile = await this.authorizationLifecycle?.admitLaunch({
       agentId: resolvedAgentId,
       config,
       workspaceId: options.workspaceId,
@@ -1113,14 +1130,18 @@ export class AgentManager {
     const launchContext = await this.buildLaunchContext(resolvedAgentId, client, options?.env);
     const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
     const createOptions = this.buildCreateSessionOptions(options);
+    const rootQuotaEpochId =
+      this.authorizationLifecycle?.resolveRootQuotaEpochId?.(options.labels) ?? randomUUID();
     const session = await client.createSession(providerLaunchConfig, launchContext, createOptions);
     const agent = await this.registerSession(session, storedConfig, resolvedAgentId, {
       labels: options.labels,
       initialTitle: options.initialTitle,
       workspaceId: options.workspaceId,
       owner: options.owner,
+      providerSessionGeneration: randomUUID(),
+      rootQuotaEpochId,
     });
-    return this.authorizeRegisteredSession(agent);
+    return this.authorizeRegisteredSession(agent, admittedProfile || undefined);
   }
 
   private buildCreateSessionOptions(options?: {
@@ -1141,9 +1162,12 @@ export class AgentManager {
       createdAt?: Date;
       updatedAt?: Date;
       lastUserMessageAt?: Date | null;
+      providerSessionGeneration?: string;
+      rootQuotaEpochId?: string;
       labels?: Record<string, string>;
       workspaceId?: string;
       owner?: AgentOwner;
+      runtimeAttestation?: RuntimeAttestation;
     },
     resumeOptions?: AgentResumeSessionOptions,
   ): Promise<ManagedAgent> {
@@ -1160,9 +1184,12 @@ export class AgentManager {
       createdAt?: Date;
       updatedAt?: Date;
       lastUserMessageAt?: Date | null;
+      providerSessionGeneration?: string;
+      rootQuotaEpochId?: string;
       labels?: Record<string, string>;
       workspaceId?: string;
       owner?: AgentOwner;
+      runtimeAttestation?: RuntimeAttestation;
     },
     resumeOptions?: AgentResumeSessionOptions,
   ): Promise<ManagedAgent> {
@@ -1179,12 +1206,14 @@ export class AgentManager {
     } as AgentSessionConfig;
     const requestedProfile =
       resumeOptions?.purpose === "history" ? ("review-readonly" as const) : undefined;
-    await this.authorizationLifecycle?.admitLaunch({
+    const admittedProfile = await this.authorizationLifecycle?.admitLaunch({
       agentId: resolvedAgentId,
       config: mergedConfig,
       workspaceId: options?.workspaceId,
       labels: options?.labels,
       requestedProfile,
+      persistedRuntimeAttestation: options?.runtimeAttestation,
+      resume: true,
     });
     const { storedConfig, launchConfig } = await this.prepareSessionConfig(
       mergedConfig,
@@ -1206,11 +1235,16 @@ export class AgentManager {
       launchContext,
       resumeOptions,
     );
+    const rootQuotaEpochId =
+      options?.rootQuotaEpochId ??
+      this.authorizationLifecycle?.resolveRootQuotaEpochId?.(options?.labels) ??
+      randomUUID();
     const agent = await this.registerSession(session, storedConfig, resolvedAgentId, {
       ...options,
       persistence: handle,
+      rootQuotaEpochId,
     });
-    return this.authorizeRegisteredSession(agent, requestedProfile);
+    return this.authorizeRegisteredSession(agent, admittedProfile || requestedProfile);
   }
 
   importProviderSession(input: {
@@ -1276,6 +1310,7 @@ export class AgentManager {
       const agent = await this.registerSession(imported.session, importedConfig, resolvedAgentId, {
         labels: input.labels,
         workspaceId: input.workspaceId,
+        rootQuotaEpochId: randomUUID(),
         timelineRows,
         timelineNextSeq: timelineRows.length + 1,
         persistence: imported.persistence,
@@ -1342,7 +1377,7 @@ export class AgentManager {
       workspaceId: existing.workspaceId,
       labels: existing.labels,
     });
-    this.authorizationLifecycle?.revoke(agentId);
+    await this.authorizationLifecycle?.revoke(agentId);
     const { storedConfig, launchConfig } = await this.prepareSessionConfig(refreshConfig, agentId);
     const launchContext = await this.buildLaunchContext(agentId, client);
     const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
@@ -1382,6 +1417,8 @@ export class AgentManager {
         createdAt: existing.createdAt,
         updatedAt: existing.updatedAt,
         lastUserMessageAt: existing.lastUserMessageAt,
+        providerSessionGeneration: existing.providerSessionGeneration,
+        rootQuotaEpochId: existing.rootQuotaEpochId,
         historyPrimed: rehydrateFromDisk ? false : preservedHistoryPrimed,
         lastUsage: preservedLastUsage,
         lastError: preservedLastError,
@@ -1399,20 +1436,29 @@ export class AgentManager {
     requestedProfile?: AgentAuthorizationLaunchInput["requestedProfile"],
   ): Promise<ManagedAgent> {
     try {
-      if (requestedProfile) {
-        await this.authorizationLifecycle?.register(agent, { requestedProfile });
-      } else {
-        await this.authorizationLifecycle?.register(agent);
-      }
+      await this.authorizationLifecycle?.register(agent, {
+        ...(requestedProfile ? { requestedProfile } : {}),
+        persistRuntimeAttestation: async (attestation) => {
+          const registered = this.agents.get(agent.id);
+          if (!registered || registered.session !== agent.session) {
+            throw new Error(`Agent ${agent.id} changed before runtime attestation persistence`);
+          }
+          registered.runtimeAttestation = attestation;
+          agent.runtimeAttestation = attestation;
+          await this.persistSnapshot(registered);
+        },
+      });
       return agent;
     } catch (error) {
       await this.closeAgent(agent.id).catch((closeError) => {
-        this.logger.warn({ agentId: agent.id, err: closeError }, "Failed to close unauthorized agent");
+        this.logger.warn(
+          { agentId: agent.id, err: closeError },
+          "Failed to close unauthorized agent",
+        );
       });
       throw error;
     }
   }
-
 
   private async closeReloadedSession(session: AgentSession, agentId: string): Promise<void> {
     try {
@@ -1487,7 +1533,7 @@ export class AgentManager {
 
   private async closeAgentRuntime(agentId: string): Promise<void> {
     const agent = this.requireAgent(agentId);
-    this.authorizationLifecycle?.revoke(agentId);
+    await this.authorizationLifecycle?.revoke(agentId);
     this.logger.trace(
       {
         agentId,
@@ -1506,6 +1552,21 @@ export class AgentManager {
       await agent.session.close();
     } catch (error) {
       closeError = error;
+    }
+    if (
+      closeError === undefined &&
+      this.acceptingAgentRegistrations &&
+      agent.providerSessionGeneration &&
+      agent.session.id
+    ) {
+      try {
+        await this.authorizationLifecycle?.releaseSessionUsage?.(
+          agent.session.id,
+          agent.providerSessionGeneration,
+        );
+      } catch (error) {
+        closeError = error;
+      }
     }
 
     let persistError: unknown;
@@ -1597,6 +1658,9 @@ export class AgentManager {
     this.discardRetainedAgentState(agentId);
 
     await this.cascadeArchiveChildren(agentId);
+    if (stored.rootQuotaEpochId) {
+      await this.authorizationLifecycle?.compactArchivedEpoch?.(stored.rootQuotaEpochId);
+    }
 
     return { archivedAt };
   }
@@ -1700,7 +1764,7 @@ export class AgentManager {
 
   async setAgentMode(agentId: string, modeId: string): Promise<AgentProviderNotice | null> {
     const agent = this.requireSessionAgent(agentId);
-    this.authorizationLifecycle?.revoke(agentId);
+    await this.authorizationLifecycle?.revoke(agentId);
     const notice = (await agent.session.setMode(modeId)) ?? null;
     await this.drainSessionEvents(agentId);
     const currentMode = (await agent.session.getCurrentMode()) ?? modeId;
@@ -1721,7 +1785,7 @@ export class AgentManager {
     const normalizedModelId =
       typeof modelId === "string" && modelId.trim().length > 0 ? modelId : null;
 
-    this.authorizationLifecycle?.revoke(agentId);
+    await this.authorizationLifecycle?.revoke(agentId);
     if (agent.session.setModel) {
       await agent.session.setModel(normalizedModelId);
     }
@@ -1746,7 +1810,7 @@ export class AgentManager {
         ? thinkingOptionId
         : null;
 
-    this.authorizationLifecycle?.revoke(agentId);
+    await this.authorizationLifecycle?.revoke(agentId);
     let notice: AgentProviderNotice | null = null;
     if (agent.session.setThinkingOption) {
       notice = (await agent.session.setThinkingOption(normalizedThinkingOptionId)) ?? null;
@@ -1773,7 +1837,7 @@ export class AgentManager {
       throw new Error("Agent session does not support setting features");
     }
 
-    this.authorizationLifecycle?.revoke(agentId);
+    await this.authorizationLifecycle?.revoke(agentId);
     await agent.session.setFeature(featureId, value);
     await this.drainSessionEvents(agentId);
     agent.config.featureValues = { ...agent.config.featureValues, [featureId]: value };
@@ -1929,6 +1993,9 @@ export class AgentManager {
 
     await this.fireAgentArchived(agentId);
     await this.cascadeArchiveChildren(agentId);
+    if (nextRecord.rootQuotaEpochId) {
+      await this.authorizationLifecycle?.compactArchivedEpoch?.(nextRecord.rootQuotaEpochId);
+    }
 
     return nextRecord;
   }
@@ -2460,8 +2527,7 @@ export class AgentManager {
         throw new Error("Capability authorization is unavailable");
       }
       const trustedHumanApproval = options.origin === "human-client";
-      const owningAgentDenial =
-        response.behavior === "deny" && options.origin === "agent-socket";
+      const owningAgentDenial = response.behavior === "deny" && options.origin === "agent-socket";
       if (!trustedHumanApproval && !owningAgentDenial) {
         throw new Error("Capability approvals require an authenticated human approval channel");
       }
@@ -2929,7 +2995,10 @@ export class AgentManager {
       initialTitle?: string | null;
       publishWhenReady?: boolean;
       workspaceId?: string;
+      providerSessionGeneration?: string;
+      rootQuotaEpochId?: string;
       owner?: AgentOwner;
+      runtimeAttestation?: RuntimeAttestation;
     },
   ): Promise<ManagedAgent> {
     let registered = false;
@@ -3050,6 +3119,7 @@ export class AgentManager {
     return { durableTimelineHasRows };
   }
 
+  // eslint-disable-next-line complexity
   private buildManagedAgentForRegister(params: {
     resolvedAgentId: string;
     session: AgentSession;
@@ -3068,7 +3138,10 @@ export class AgentManager {
           attention?: AttentionState;
           persistence?: AgentPersistenceHandle;
           workspaceId?: string;
+          providerSessionGeneration?: string;
+          rootQuotaEpochId?: string;
           owner?: AgentOwner;
+          runtimeAttestation?: RuntimeAttestation;
         }
       | undefined;
   }): ActiveManagedAgent {
@@ -3076,9 +3149,12 @@ export class AgentManager {
     return {
       id: resolvedAgentId,
       provider: config.provider,
+      providerSessionGeneration: options?.providerSessionGeneration,
+      rootQuotaEpochId: options?.rootQuotaEpochId,
       cwd: config.cwd,
       workspaceId: options?.workspaceId,
       owner: options?.owner,
+      runtimeAttestation: options?.runtimeAttestation,
       session,
       capabilities: session.capabilities,
       config,
@@ -4434,6 +4510,7 @@ export class AgentManager {
       agentId,
       env: {
         ...env,
+        ...this.trustedLaunchEnvironment,
         PASEO_AGENT_ID: agentId,
       },
     };

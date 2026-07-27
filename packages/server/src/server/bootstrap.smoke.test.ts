@@ -89,7 +89,7 @@ const SHUTDOWN_AUTHORIZATION_POLICY = parsePermissionPolicy({
     git_push_branch: { ttl_seconds: 600, uses: 3 },
   },
   sandbox: {
-    profile_protocol: "paseo-session-sandbox-v1",
+    profile_protocol: "paseo-session-sandbox-v2",
     model_gateway_protocol: "paseo-model-gateway-v1",
     agent_socket_protocol: "paseo-agent-control-v1",
     egress_protocol: "paseo-contained-egress-v1",

@@ -19,10 +19,12 @@ export interface AuthorizationCallerContext {
 export interface CanonicalizedInvocation<T = unknown> {
   value: T;
   resource: AuthorizationResource;
+  dispatchValue?: unknown;
 }
 
 export interface AuthorizationRoute<TInput = unknown, TCanonical = unknown, TResult = unknown> {
   action: AuthorizationActionId;
+  requiresOpaqueDispatch?: boolean;
   canonicalize: (
     input: TInput,
     context: AuthorizationCallerContext,
@@ -34,6 +36,12 @@ export interface GatewayExecution<TResult = unknown> {
   decision: AuthorizationDecision;
   request: AuthorizationRequest;
   value?: TResult;
+}
+
+function compareCanonicalKeys(left: string, right: string): number {
+  if (left < right) return -1;
+  if (left > right) return 1;
+  return 0;
 }
 
 function canonicalizeJson(value: unknown): string {
@@ -48,7 +56,7 @@ function canonicalizeJson(value: unknown): string {
   if (typeof value === "object") {
     return `{${Object.entries(value as Record<string, unknown>)
       .filter(([, item]) => item !== undefined)
-      .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+      .sort(([left], [right]) => compareCanonicalKeys(left, right))
       .map(([key, item]) => `${JSON.stringify(key)}:${canonicalizeJson(item)}`)
       .join(",")}}`;
   }
@@ -68,7 +76,8 @@ export class AuthorizationGateway {
     toolName: string,
     route: AuthorizationRoute<TInput, TCanonical, TResult>,
   ): void {
-    if (this.routes.has(toolName)) throw new Error(`Authorization route already registered: ${toolName}`);
+    if (this.routes.has(toolName))
+      throw new Error(`Authorization route already registered: ${toolName}`);
     this.routes.set(toolName, route as AuthorizationRoute);
   }
 
@@ -76,12 +85,14 @@ export class AuthorizationGateway {
     return [...this.routes.keys()].sort();
   }
 
+  // eslint-disable-next-line complexity
   async execute<TResult>(input: {
     toolName: string;
     toolCallId: string;
     rawInput: unknown;
     context: AuthorizationCallerContext;
     handle?: (value: unknown, context: AuthorizationCallerContext) => TResult | Promise<TResult>;
+    resolveChildAgentId?: (value: TResult) => string | null;
   }): Promise<GatewayExecution<TResult>> {
     const route = this.routes.get(input.toolName);
     let canonicalized: CanonicalizedInvocation | null = null;
@@ -118,12 +129,55 @@ export class AuthorizationGateway {
       return { decision: evaluation.decision, request: evaluation.request };
     }
 
+    let createdChildAgentId: string | null = null;
     try {
-      const value = (await (input.handle ?? route.handle)(canonicalized.value, input.context)) as TResult;
+      const current = await route.canonicalize(input.rawInput, input.context);
+      const dispatchChanged =
+        (canonicalized.dispatchValue === undefined) !== (current.dispatchValue === undefined) ||
+        (canonicalized.dispatchValue !== undefined &&
+          current.dispatchValue !== undefined &&
+          canonicalizeJson(canonicalized.dispatchValue) !==
+            canonicalizeJson(current.dispatchValue));
+      const bindingChanged =
+        parametersDigest(current.value) !== digest ||
+        canonicalizeJson(current.resource) !== canonicalizeJson(evaluation.request.resource) ||
+        dispatchChanged;
+      if (bindingChanged || (route.requiresOpaqueDispatch && current.dispatchValue === undefined)) {
+        await this.engine.recordResult(evaluation, "failure", "authorization-binding-changed");
+        throw new Error("Authorization binding changed before dispatch");
+      }
+      if (evaluation.childReservation) this.engine.markChildHandlerStarted(evaluation);
+      const dispatchValue = current.dispatchValue ?? current.value;
+      const value = (await (input.handle ?? route.handle)(dispatchValue, input.context)) as TResult;
+      if (evaluation.childReservation) {
+        const childAgentId = input.resolveChildAgentId?.(value) ?? null;
+        if (!childAgentId) throw new Error("Child creation returned no registered agent identity");
+        createdChildAgentId = childAgentId;
+        await this.engine.commitChildReservation(evaluation, childAgentId);
+      }
       await this.engine.recordResult(evaluation, "success", "handler-completed");
       return { decision: evaluation.decision, request: evaluation.request, value };
     } catch (error) {
-      await this.engine.recordResult(evaluation, "failure", "handler-failed");
+      const possibleChildAgentId =
+        createdChildAgentId ??
+        (error && typeof error === "object" && "paseoChildAgentId" in error
+          ? String((error as { paseoChildAgentId: unknown }).paseoChildAgentId)
+          : null);
+      if (evaluation.childReservation) {
+        if (possibleChildAgentId) {
+          await this.engine.commitChildReservation(evaluation, possibleChildAgentId);
+        } else {
+          await this.engine.releaseChildReservation(evaluation);
+        }
+      }
+      if (
+        !(
+          error instanceof Error &&
+          error.message === "Authorization binding changed before dispatch"
+        )
+      ) {
+        await this.engine.recordResult(evaluation, "failure", "handler-failed");
+      }
       throw error;
     }
   }

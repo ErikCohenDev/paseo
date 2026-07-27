@@ -37,10 +37,7 @@ import {
   type ToolCallDetail,
 } from "../../agent-sdk-types.js";
 import type { PaseoToolCatalog } from "../../tools/types.js";
-import {
-  createContainedOmpSpawner,
-  spawnContainedOmp,
-} from "../../containment/launcher.js";
+import { createContainedOmpSpawner, spawnContainedOmp } from "../../containment/launcher.js";
 import { importSessionFromPersistence } from "../../provider-session-import.js";
 import { runProviderTurn } from "../provider-runner.js";
 import {
@@ -471,6 +468,8 @@ function buildResumeStartInput(input: {
     cwd: input.resumeConfig.cwd,
     protocolMode: "rpc-ui",
     env: input.launchContext?.env,
+    authorizationSessionId: input.launchContext?.agentId ? randomUUID() : undefined,
+    agentId: input.launchContext?.agentId,
     session: input.sessionFile,
     model: input.resumeConfig.model,
     thinkingOptionId: normalizeOmpThinkingOption(input.resumeConfig.thinkingOptionId) ?? undefined,
@@ -954,6 +953,10 @@ export class OmpAgentSession implements AgentSession {
 
   get id(): string | null {
     return this.state.sessionId;
+  }
+
+  get verifiedLoopbackLease() {
+    return this.runtimeSession.verifiedLoopbackLease;
   }
 
   async run(prompt: AgentPromptInput, options?: AgentRunOptions): Promise<AgentRunResult> {
@@ -2273,6 +2276,8 @@ export class OmpAgentClient implements AgentClient {
       extraArgs: launchMode.extraArgs,
       systemPrompt: composeSystemPromptParts(config.systemPrompt, config.daemonAppendSystemPrompt),
       env: launchContext?.env,
+      authorizationSessionId: launchContext?.agentId ? randomUUID() : undefined,
+      agentId: launchContext?.agentId,
     });
     try {
       await this.configureNativePaseoTools(runtimeSession, launchContext?.paseoTools);

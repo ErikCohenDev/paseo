@@ -33,7 +33,7 @@ function fixtureEnvironment(root: string): NodeJS.ProcessEnv {
     PASEO_OMP_CONTAINMENT_LAUNCHER_SHA256: sha256(launcher),
     PASEO_OMP_CONTAINMENT_PROFILE: profile,
     PASEO_OMP_CONTAINMENT_PROFILE_SHA256: sha256(profile),
-    PASEO_OMP_CONTAINMENT_PROTOCOL: "paseo-session-sandbox-v1",
+    PASEO_OMP_CONTAINMENT_PROTOCOL: "paseo-session-sandbox-v2",
     PASEO_OMP_MODEL_GATEWAY_PROTOCOL: "paseo-model-gateway-v1",
     PASEO_OMP_MODEL_GATEWAY_URL: "http://localhost:47653",
   };

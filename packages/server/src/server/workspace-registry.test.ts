@@ -1,6 +1,14 @@
 import os from "node:os";
 import path from "node:path";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 
 import { beforeEach, afterEach, describe, expect, test } from "vitest";
 
@@ -50,7 +58,7 @@ describe("workspace registries", () => {
   const logger = createTestLogger();
 
   beforeEach(() => {
-    tmpDir = mkdtempSync(path.join(os.tmpdir(), "workspace-registry-"));
+    tmpDir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "workspace-registry-")));
     projectRegistry = new FileBackedProjectRegistry(
       path.join(tmpDir, "projects", "projects.json"),
       logger,
@@ -456,5 +464,189 @@ describe("workspace registries", () => {
       title: "Payments work",
       pinnedAt: "2026-03-03T00:00:00.000Z",
     });
+  });
+
+  test("attests legacy roots once and keeps the migration byte-for-byte idempotent", async () => {
+    const root = path.join(tmpDir, "workspace");
+    mkdirSync(root);
+    const registryPath = path.join(tmpDir, "projects", "workspaces.json");
+    mkdirSync(path.dirname(registryPath), { recursive: true });
+    const legacy = {
+      workspaceId: "ws-legacy",
+      projectId: "proj-legacy",
+      cwd: root,
+      kind: "directory",
+      displayName: "workspace",
+      createdAt: "2026-03-01T00:00:00.000Z",
+      updatedAt: "2026-03-01T00:00:00.000Z",
+      archivedAt: null,
+    };
+    writeFileSync(registryPath, JSON.stringify([legacy]));
+
+    await workspaceRegistry.initialize();
+    expect(workspaceRegistry.isWritableReady()).toBe(true);
+    expect((await workspaceRegistry.get("ws-legacy"))?.rootIdentity).toMatchObject({
+      workspaceId: "ws-legacy",
+      canonicalRoot: root,
+    });
+    const migratedBytes = readFileSync(registryPath);
+
+    const reloaded = new FileBackedWorkspaceRegistry(registryPath, logger);
+    await reloaded.initialize();
+    expect(reloaded.isWritableReady()).toBe(true);
+    expect(readFileSync(registryPath)).toEqual(migratedBytes);
+  });
+
+  test("preserves legacy registry bytes and closes writable admission when any root is invalid", async () => {
+    const root = path.join(tmpDir, "workspace");
+    mkdirSync(root);
+    const registryPath = path.join(tmpDir, "projects", "workspaces.json");
+    mkdirSync(path.dirname(registryPath), { recursive: true });
+    const record = (workspaceId: string, cwd: string) => ({
+      workspaceId,
+      projectId: `project-${workspaceId}`,
+      cwd,
+      kind: "directory",
+      displayName: workspaceId,
+      createdAt: "2026-03-01T00:00:00.000Z",
+      updatedAt: "2026-03-01T00:00:00.000Z",
+      archivedAt: null,
+    });
+    const original = Buffer.from(
+      JSON.stringify([record("valid", root), record("missing", path.join(tmpDir, "missing"))]),
+    );
+    writeFileSync(registryPath, original);
+
+    await workspaceRegistry.initialize();
+    expect(workspaceRegistry.isWritableReady()).toBe(false);
+    expect(readFileSync(registryPath)).toEqual(original);
+  });
+
+  test("rejects malformed identities, symlink roots, and replaced roots", async () => {
+    const registryPath = path.join(tmpDir, "projects", "workspaces.json");
+    mkdirSync(path.dirname(registryPath), { recursive: true });
+    const realRoot = path.join(tmpDir, "real");
+    const aliasRoot = path.join(tmpDir, "alias");
+    mkdirSync(realRoot);
+    symlinkSync(realRoot, aliasRoot, "dir");
+    const base = {
+      projectId: "project",
+      kind: "directory",
+      displayName: "workspace",
+      createdAt: "2026-03-01T00:00:00.000Z",
+      updatedAt: "2026-03-01T00:00:00.000Z",
+      archivedAt: null,
+    };
+    const malformed = Buffer.from(
+      JSON.stringify([
+        {
+          ...base,
+          workspaceId: "malformed",
+          cwd: realRoot,
+          rootIdentity: {
+            workspaceId: "malformed",
+            canonicalRoot: realRoot,
+            device: "-1",
+            inode: "2",
+          },
+        },
+      ]),
+    );
+    writeFileSync(registryPath, malformed);
+    const malformedRegistry = new FileBackedWorkspaceRegistry(registryPath, logger);
+    await malformedRegistry.initialize();
+    expect(malformedRegistry.isWritableReady()).toBe(false);
+    expect(readFileSync(registryPath)).toEqual(malformed);
+
+    const symlinkBytes = Buffer.from(
+      JSON.stringify([{ ...base, workspaceId: "symlink", cwd: aliasRoot }]),
+    );
+    writeFileSync(registryPath, symlinkBytes);
+    const symlinkRegistry = new FileBackedWorkspaceRegistry(registryPath, logger);
+    await symlinkRegistry.initialize();
+    expect(symlinkRegistry.isWritableReady()).toBe(false);
+    expect(readFileSync(registryPath)).toEqual(symlinkBytes);
+
+    const validBytes = Buffer.from(
+      JSON.stringify([{ ...base, workspaceId: "replaced", cwd: realRoot }]),
+    );
+    writeFileSync(registryPath, validBytes);
+    const validRegistry = new FileBackedWorkspaceRegistry(registryPath, logger);
+    await validRegistry.initialize();
+    expect(validRegistry.isWritableReady()).toBe(true);
+    rmSync(realRoot, { recursive: true });
+    mkdirSync(realRoot);
+    const replacedRegistry = new FileBackedWorkspaceRegistry(registryPath, logger);
+    await replacedRegistry.initialize();
+    expect(replacedRegistry.isWritableReady()).toBe(false);
+  });
+
+  test("does not require archived legacy roots to exist", async () => {
+    const registryPath = path.join(tmpDir, "projects", "workspaces.json");
+    mkdirSync(path.dirname(registryPath), { recursive: true });
+    const original = Buffer.from(
+      JSON.stringify([
+        {
+          workspaceId: "archived",
+          projectId: "project",
+          cwd: path.join(tmpDir, "missing"),
+          kind: "directory",
+          displayName: "archived",
+          createdAt: "2026-03-01T00:00:00.000Z",
+          updatedAt: "2026-03-02T00:00:00.000Z",
+          archivedAt: "2026-03-02T00:00:00.000Z",
+        },
+      ]),
+    );
+    writeFileSync(registryPath, original);
+    const archivedRegistry = new FileBackedWorkspaceRegistry(registryPath, logger);
+    await archivedRegistry.initialize();
+    expect(archivedRegistry.isWritableReady()).toBe(true);
+    expect((await archivedRegistry.get("archived"))?.rootIdentity).toBeNull();
+    expect(readFileSync(registryPath)).toEqual(original);
+  });
+
+  test("keeps provenance and root identity immutable across updates and failed persistence", async () => {
+    const root = path.join(tmpDir, "workspace");
+    mkdirSync(root);
+    const identity = {
+      workspaceId: "ws-owned",
+      canonicalRoot: root,
+      device: "1",
+      inode: "2",
+    };
+    await workspaceRegistry.initialize();
+    await workspaceRegistry.upsert(
+      createPersistedWorkspaceRecord({
+        workspaceId: "ws-owned",
+        projectId: "proj-owned",
+        cwd: root,
+        kind: "directory",
+        displayName: "workspace",
+        createdByAgentId: "creator",
+        rootIdentity: identity,
+        createdAt: "2026-03-01T00:00:00.000Z",
+        updatedAt: "2026-03-01T00:00:00.000Z",
+      }),
+    );
+    await workspaceRegistry.update("ws-owned", (record) => ({
+      ...record,
+      createdByAgentId: "attacker",
+      rootIdentity: { ...identity, inode: "999" },
+      title: "safe title",
+    }));
+    expect(await workspaceRegistry.get("ws-owned")).toMatchObject({
+      createdByAgentId: "creator",
+      rootIdentity: identity,
+      title: "safe title",
+    });
+
+    const projectsPath = path.join(tmpDir, "projects");
+    rmSync(projectsPath, { recursive: true });
+    writeFileSync(projectsPath, "not-a-directory");
+    await expect(
+      workspaceRegistry.update("ws-owned", (record) => ({ ...record, title: "lost update" })),
+    ).rejects.toThrow();
+    expect((await workspaceRegistry.get("ws-owned"))?.title).toBe("safe title");
   });
 });

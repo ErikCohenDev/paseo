@@ -142,6 +142,8 @@ import {
   type PaseoToolHostDependencies,
 } from "./agent/tools/paseo-tools.js";
 import { PublicReadBroker } from "./agent/authorization/egress/public-read.js";
+import { FilePublicReadUsageStore } from "./agent/authorization/egress/public-read-usage-store.js";
+import { LineageQuotaStore } from "./agent/authorization/lineage-quota-store.js";
 import { loadInstalledEgressRuntime } from "./agent/authorization/egress/runtime-controls.js";
 import { createGitHubGitPushControl } from "./agent/authorization/egress/github-git-push-control.js";
 import {
@@ -156,7 +158,7 @@ import { deriveAuthorizationEnvelope } from "./agent/authorization/envelope.js";
 import { AuthorizationEngine } from "./agent/authorization/engine.js";
 import {
   canonicalizePolicyValue,
-  loadPermissionPolicy,
+  loadInstalledPermissionPolicy,
   type PermissionPolicyLoadResult,
 } from "./agent/authorization/policy-loader.js";
 import {
@@ -167,11 +169,19 @@ import {
   attestOmpContainment,
   type OmpContainmentEnvironment,
 } from "./agent/containment/attestation.js";
-import { loadInstalledOmpContainmentEnvironment } from "./agent/containment/runtime-controls.js";
+import {
+  loadExternalRuntimeReleaseIdentity,
+  loadInstalledOmpContainmentEnvironment,
+} from "./agent/containment/runtime-controls.js";
+import type { VerifiedLoopbackLease } from "./agent/containment/lease-receipt-verifier.js";
 import { runGitCommand } from "../utils/run-git-command.js";
 import { bootstrapWorkspaceRegistries } from "./workspace-registry-bootstrap.js";
 import { WorkspaceReconciliationService } from "./workspace-reconciliation-service.js";
-import { FileBackedProjectRegistry, FileBackedWorkspaceRegistry } from "./workspace-registry.js";
+import {
+  FileBackedProjectRegistry,
+  FileBackedWorkspaceRegistry,
+  verifyWorkspaceRootIdentity,
+} from "./workspace-registry.js";
 import { FileBackedChatService } from "./chat/chat-service.js";
 import { CheckoutDiffManager } from "./checkout-diff-manager.js";
 import { LoopService } from "./loop-service.js";
@@ -193,7 +203,8 @@ import type { TerminalManager } from "../terminal/terminal-manager.js";
 import { createConfiguredTerminalManager } from "../terminal/terminal-manager-factory.js";
 import { applyTerminalAgentHookSetting } from "../terminal/agent-hooks/terminal-agent-hook-setting.js";
 import { createConnectionOfferV2, encodeOfferToFragmentUrl } from "./connection-offer.js";
-import { loadOrCreateDaemonKeyPair } from "./daemon-keypair.js";
+import { loadDaemonKeyPair } from "./daemon-keypair.js";
+import { loadDaemonKeyInstallation } from "./daemon-key-installation.js";
 import { startRelayTransport, type RelayTransportController } from "./relay-transport.js";
 import type { PushNotificationSender } from "./push/notifications.js";
 import { getOrCreateServerId } from "./server-id.js";
@@ -219,10 +230,7 @@ import {
 } from "./managed-processes/managed-processes.js";
 import { terminateWithTreeKill } from "../utils/tree-kill.js";
 import { isHostnameAllowed, type HostnamesConfig } from "./hostnames.js";
-import {
-  createRequireBearerMiddleware,
-  type DaemonAuthConfig,
-} from "./auth.js";
+import { createRequireBearerMiddleware, type DaemonAuthConfig } from "./auth.js";
 import { createWebUiMiddleware } from "./web-ui.js";
 import { WorkspaceAutoName } from "./workspace-auto-name.js";
 import { createGitMutationService } from "./session/git-mutation/git-mutation-service.js";
@@ -582,32 +590,94 @@ export interface CreateAgentAuthorizationLifecycleOptions {
     AuthorizationEngine,
     "getEnvelope" | "registerEnvelope" | "respondToCapabilityPermission" | "revokeAgent"
   >;
-  workspaceRegistry: Pick<FileBackedWorkspaceRegistry, "get"> | null;
+  workspaceRegistry: Pick<FileBackedWorkspaceRegistry, "get" | "isWritableReady"> | null;
   workspaceGitService: Pick<WorkspaceGitServiceImpl, "getSnapshot">;
   logger: Logger;
+  publicReadUsageStore?: Pick<FilePublicReadUsageStore, "releaseSession">;
+  compactArchivedEpoch?: (rootQuotaEpochId: string) => Promise<void>;
   containmentEnvironment?: OmpContainmentEnvironment;
+  daemonKeyInstallationId: string;
+  getAuditHead: () => {
+    installationId: string;
+    segment: number;
+    recordHash: string;
+    sequence: number;
+  };
 }
 
+// eslint-disable-next-line complexity
 function createRuntimeAttestation(
   config: AgentAuthorizationLaunchInput["config"],
   containmentEnvironment: OmpContainmentEnvironment,
+  controlEvidence: Pick<
+    CreateAgentAuthorizationLifecycleOptions,
+    "daemonKeyInstallationId" | "getAuditHead"
+  >,
+  verifiedLoopback?: VerifiedLoopbackLease,
 ): RuntimeAttestation {
   const serializedConfig = JSON.stringify(config);
   const runtimeConfigDigest = createHash("sha256")
     .update(canonicalizePolicyValue(JSON.parse(serializedConfig)), "utf8")
     .digest("hex");
+  const auditHead = controlEvidence.getAuditHead();
+  const releaseIdentity = loadExternalRuntimeReleaseIdentity();
+  const loopback = verifiedLoopback
+    ? {
+        backend: verifiedLoopback.backend,
+        authorizationSessionId: verifiedLoopback.authorizationSessionId,
+        leaseId: verifiedLoopback.leaseId,
+        ports: verifiedLoopback.ports,
+        supervisorPid: verifiedLoopback.supervisorPid,
+        supervisorStartIdentity: verifiedLoopback.supervisorStartIdentity,
+        leaseGeneration: verifiedLoopback.leaseGeneration,
+        leaseDigest: verifiedLoopback.leaseDigest,
+        loopbackControlSha256: verifiedLoopback.loopbackControlSha256,
+      }
+    : null;
+  const durableControlEvidence = {
+    daemonKeyInstallationId: controlEvidence.daemonKeyInstallationId,
+    auditInstallationId: auditHead.installationId,
+    auditSegment: auditHead.segment,
+    auditSequence: auditHead.sequence,
+    auditRecordHash: auditHead.recordHash,
+    paseoSourceRevision: releaseIdentity?.paseoSourceRevision ?? null,
+    productContextInstallManifestSha256: releaseIdentity?.securityManifestSha256 ?? null,
+    ompExecutablePath: releaseIdentity?.ompExecutablePath ?? null,
+    ompExecutableSha256: releaseIdentity?.ompExecutableSha256 ?? null,
+    ompExtensionSha256: releaseIdentity?.ompExtensionSha256 ?? null,
+    runtimeCapsuleInputSha256: releaseIdentity?.runtimeCapsuleInputSha256 ?? null,
+    runtimeCapsuleSha256: releaseIdentity?.runtimeCapsuleSha256 ?? null,
+    leaseReceiptKeyId: verifiedLoopback?.keyId ?? null,
+    leaseReceiptSha256: verifiedLoopback?.receiptSha256 ?? null,
+    loopbackControlSha256: verifiedLoopback?.loopbackControlSha256 ?? null,
+    loopback,
+  };
   if (config.provider !== "omp") {
     return {
-      protocol: "paseo-session-sandbox-v1",
+      protocol: "paseo-session-sandbox-v2",
       contained: false,
       launcherDigest: null,
       sandboxProfileDigest: null,
       modelGatewayProtocol: "paseo-model-gateway-v1",
       runtimeConfigDigest,
+      ...durableControlEvidence,
     };
   }
 
   const attestation = attestOmpContainment(containmentEnvironment);
+  if (releaseIdentity) {
+    const expectedProfileDigest =
+      process.platform === "darwin"
+        ? releaseIdentity.macosContainmentProfileSha256
+        : releaseIdentity.linuxContainmentProfileSha256;
+    if (
+      attestation.launcherSha256 !== releaseIdentity.containmentLauncherSha256 ||
+      attestation.profileSha256 !== expectedProfileDigest ||
+      containmentEnvironment.PASEO_OMP_EXTENSION_SHA256 !== releaseIdentity.ompExtensionSha256
+    ) {
+      throw new Error("Installed OMP containment controls do not match the release identity");
+    }
+  }
   return {
     protocol: attestation.protocol,
     contained: true,
@@ -615,13 +685,45 @@ function createRuntimeAttestation(
     sandboxProfileDigest: attestation.profileSha256,
     modelGatewayProtocol: "paseo-model-gateway-v1",
     runtimeConfigDigest,
+    ...durableControlEvidence,
   };
 }
 
+const RESUME_ATTESTATION_IDENTITY_FIELDS = [
+  "protocol",
+  "contained",
+  "launcherDigest",
+  "sandboxProfileDigest",
+  "modelGatewayProtocol",
+  "runtimeConfigDigest",
+  "daemonKeyInstallationId",
+  "auditInstallationId",
+  "paseoSourceRevision",
+  "productContextInstallManifestSha256",
+  "ompExecutablePath",
+  "ompExecutableSha256",
+  "ompExtensionSha256",
+  "runtimeCapsuleInputSha256",
+  "runtimeCapsuleSha256",
+] as const satisfies readonly (keyof RuntimeAttestation)[];
+
+function isCurrentResumeAttestation(
+  persisted: RuntimeAttestation | undefined,
+  current: RuntimeAttestation,
+): boolean {
+  return (
+    persisted !== undefined &&
+    RESUME_ATTESTATION_IDENTITY_FIELDS.every((field) => persisted[field] === current[field])
+  );
+}
+
+// eslint-disable-next-line complexity
 function assertLaunchAdmitted(
   provider: string,
   admission: ProviderAdmissionDecision,
   workspace: AuthorizationWorkspaceEvidence | null,
+  runtimeAttestation?: RuntimeAttestation,
+  postlaunch = false,
 ): void {
   if (admission.reason !== "admitted") {
     throw new Error(`Provider '${provider}' authorization admission denied: ${admission.reason}`);
@@ -636,6 +738,29 @@ function assertLaunchAdmitted(
   ) {
     throw new Error(
       "Developer-default authorization requires a managed, clean workspace with a recovery point",
+    );
+  }
+  if (
+    postlaunch &&
+    provider === "omp" &&
+    admission.profile === "developer-default" &&
+    runtimeAttestation?.loopback == null
+  ) {
+    throw new Error("Developer-default OMP authorization requires a verified loopback lease");
+  }
+  if (
+    postlaunch &&
+    provider === "omp" &&
+    admission.profile === "developer-default" &&
+    (runtimeAttestation?.paseoSourceRevision == null ||
+      runtimeAttestation.productContextInstallManifestSha256 == null ||
+      runtimeAttestation.ompExecutableSha256 == null ||
+      runtimeAttestation.ompExtensionSha256 == null ||
+      runtimeAttestation.runtimeCapsuleInputSha256 == null ||
+      runtimeAttestation.runtimeCapsuleSha256 == null)
+  ) {
+    throw new Error(
+      "Developer-default OMP authorization requires a verified external runtime release identity",
     );
   }
 }
@@ -667,7 +792,16 @@ export function createAgentAuthorizationLifecycle(
       ? await options.workspaceRegistry?.get(input.workspaceId)
       : null;
     const workspaceRoot = workspace?.cwd ?? input.config.cwd;
-    const managed = workspace != null && workspace.archivedAt === null;
+    let identityValid = false;
+    if (workspace && workspace.archivedAt === null) {
+      try {
+        await verifyWorkspaceRootIdentity(workspace);
+        identityValid = true;
+      } catch {
+        identityValid = false;
+      }
+    }
+    const managed = identityValid && options.workspaceRegistry?.isWritableReady() === true;
     let clean = false;
     let recoveryPoint: string | null = null;
     try {
@@ -699,24 +833,48 @@ export function createAgentAuthorizationLifecycle(
 
   return {
     admitLaunch: async (input) => {
-      const runtimeAttestation = createRuntimeAttestation(input.config, containmentEnvironment);
+      const runtimeAttestation = createRuntimeAttestation(
+        input.config,
+        containmentEnvironment,
+        options,
+      );
+      const requestedProfile =
+        input.resume &&
+        !isCurrentResumeAttestation(input.persistedRuntimeAttestation, runtimeAttestation)
+          ? "review-readonly"
+          : input.requestedProfile;
       const admission = admitProvider({
         policy: options.policy,
         provider: input.config.provider,
-        requestedProfile: input.requestedProfile,
+        requestedProfile,
         contained: runtimeAttestation.contained,
       });
       const workspace =
         admission.profile === "developer-default" ? await inspectWorkspace(input) : null;
       assertLaunchAdmitted(input.config.provider, admission, workspace);
       enforceRuntimeProfile(input.config, admission);
+      return admission.profile;
+    },
+    resolveRootQuotaEpochId: (labels) => {
+      const parentAgentId = getParentAgentIdFromLabels(labels ?? {});
+      if (!parentAgentId) return undefined;
+      const parent = options.engine.getEnvelope(parentAgentId);
+      if (!parent?.rootQuotaEpochId) {
+        throw new Error(`Parent ${parentAgentId} has no lineage quota epoch`);
+      }
+      return parent.rootQuotaEpochId;
     },
     register: async (agent, input) => {
-      options.engine.revokeAgent(agent.id);
+      await options.engine.revokeAgent(agent.id);
       if (!agent.session?.id) {
         throw new Error(`Agent ${agent.id} has no provider session identity`);
       }
-      const runtimeAttestation = createRuntimeAttestation(agent.config, containmentEnvironment);
+      const runtimeAttestation = createRuntimeAttestation(
+        agent.config,
+        containmentEnvironment,
+        options,
+        agent.session.verifiedLoopbackLease,
+      );
       const workspace = await inspectWorkspace({
         agentId: agent.id,
         config: agent.config,
@@ -728,13 +886,23 @@ export function createAgentAuthorizationLifecycle(
         requestedProfile: input?.requestedProfile,
         contained: runtimeAttestation.contained,
       });
-      assertLaunchAdmitted(agent.provider, admission, workspace);
+      assertLaunchAdmitted(agent.provider, admission, workspace, runtimeAttestation, true);
+      if (admission.profile === "developer-default") {
+        if (!input?.persistRuntimeAttestation) {
+          throw new Error(
+            "Writable authorization requires durable runtime attestation persistence",
+          );
+        }
+        await input.persistRuntimeAttestation(runtimeAttestation);
+      }
       const parentAgentId = getParentAgentIdFromLabels(agent.labels);
       const parentEnvelope = parentAgentId ? options.engine.getEnvelope(parentAgentId) : null;
       const envelope = await deriveAuthorizationEnvelope({
         policyDigest: options.policy.status === "ready" ? options.policy.digest : "0".repeat(64),
         agentId: agent.id,
+        rootQuotaEpochId: agent.rootQuotaEpochId,
         sessionId: agent.session.id,
+        providerSessionGeneration: agent.providerSessionGeneration,
         provider: agent.provider,
         workspaceId: workspace.workspaceId,
         workspaceRoot: workspace.workspaceRoot,
@@ -752,15 +920,20 @@ export function createAgentAuthorizationLifecycle(
       });
       options.engine.registerEnvelope(envelope);
     },
+    releaseSessionUsage: async (sessionId, providerSessionGeneration) => {
+      await options.publicReadUsageStore?.releaseSession(sessionId, providerSessionGeneration);
+    },
+    compactArchivedEpoch: options.compactArchivedEpoch,
     respondToCapabilityPermission: async (input) => {
       await options.engine.respondToCapabilityPermission(input);
     },
-    revoke: (agentId) => {
-      options.engine.revokeAgent(agentId);
+    revoke: async (agentId) => {
+      await options.engine.revokeAgent(agentId);
     },
   };
 }
 
+// eslint-disable-next-line complexity
 export async function createPaseoDaemon(
   config: PaseoDaemonConfig,
   rootLogger: Logger,
@@ -779,17 +952,20 @@ export async function createPaseoDaemon(
   const browserToolsBroker = new BrowserToolsBroker({});
 
   const serverId = getOrCreateServerId(config.paseoHome, { logger });
-  const daemonKeyPair = await loadOrCreateDaemonKeyPair(config.paseoHome, logger);
+  const daemonKeyPair = loadDaemonKeyPair(config.paseoHome);
+  const daemonKeyInstallation = loadDaemonKeyInstallation(config.paseoHome, daemonKeyPair);
   const authorizationPolicy =
-    dependencies.authorizationPolicy ??
-    (await loadPermissionPolicy(path.join(config.paseoHome, "policy", "permission-policy.json")));
+    dependencies.authorizationPolicy ?? (await loadInstalledPermissionPolicy(config.paseoHome));
   const installedContainmentEnvironment = await loadInstalledOmpContainmentEnvironment(
     config.paseoHome,
   );
   const ompContainmentEnvironment: NodeJS.ProcessEnv = {
     ...process.env,
-    ...(installedContainmentEnvironment ?? {}),
+    ...installedContainmentEnvironment,
   };
+  const ompExtensionEndpoint = process.env.PASEO_OMP_MODEL_GATEWAY_URL
+    ? new URL("paseo-extension-events", process.env.PASEO_OMP_MODEL_GATEWAY_URL).toString()
+    : undefined;
   const installedEgressRuntime =
     dependencies.egress?.packageInstallBroker && dependencies.egress?.gitPushBroker
       ? null
@@ -811,18 +987,31 @@ export async function createPaseoDaemon(
           gitBranchProtection,
         )
       : undefined;
+  const lineageQuotas = new LineageQuotaStore(
+    path.join(config.paseoHome, "state", "authorization-lineage-quotas.json"),
+  );
+  await lineageQuotas.initialize();
   const authorizationAuditKey = createHash("sha256")
     .update(daemonKeyPair.keyPair.secretKey)
-    .update("paseo-authorization-audit-v1", "utf8")
+    .update("paseo-authorization-audit-v2", "utf8")
     .digest();
   const authorizationAudit = new AuthorizationAuditWriter(
     path.join(config.paseoHome, "audit", "authorization.jsonl"),
     authorizationAuditKey,
   );
   await authorizationAudit.initialize();
+  const publicReadUsageStore = new FilePublicReadUsageStore(
+    path.join(config.paseoHome, "state", "public-read-usage.json"),
+    2 * 1024 * 1024,
+  );
+  await publicReadUsageStore.initialize();
+  const publicReadBroker =
+    dependencies.egress?.publicReadBroker ??
+    new PublicReadBroker({ usageStore: publicReadUsageStore });
   const authorizationEngine = new AuthorizationEngine({
     policy: authorizationPolicy,
     audit: authorizationAudit,
+    lineageQuotas,
   });
   const managedProcesses = createBootstrapManagedProcessRegistry(config, logger);
   // Reconcile the helper-process ledger in the background so it never blocks the
@@ -1100,6 +1289,14 @@ export async function createPaseoDaemon(
     },
     mcpAuthToken: agentMcpAuthToken,
     logger,
+    trustedLaunchEnvironment: installedContainmentEnvironment
+      ? {
+          PASEO_OMP_EXTENSION_PATH: installedContainmentEnvironment.PASEO_OMP_EXTENSION_PATH ?? "",
+          PASEO_OMP_EXTENSION_SHA256:
+            installedContainmentEnvironment.PASEO_OMP_EXTENSION_SHA256 ?? "",
+          ...(ompExtensionEndpoint ? { PASEO_OMP_EXTENSION_ENDPOINT: ompExtensionEndpoint } : {}),
+        }
+      : {},
     authorizationLifecycle: createAgentAuthorizationLifecycle({
       policy: authorizationPolicy,
       engine: authorizationEngine,
@@ -1107,6 +1304,12 @@ export async function createPaseoDaemon(
       workspaceGitService,
       logger,
       containmentEnvironment: ompContainmentEnvironment,
+      daemonKeyInstallationId: daemonKeyInstallation.installationId,
+      getAuditHead: () => authorizationAudit.getHead(),
+      publicReadUsageStore,
+      compactArchivedEpoch: async (rootQuotaEpochId) => {
+        await lineageQuotas.compactArchivedEpoch(rootQuotaEpochId, () => agentStorage.list());
+      },
     }),
   });
 
@@ -1117,6 +1320,7 @@ export async function createPaseoDaemon(
   );
   await agentStorage.initialize();
   logger.info({ elapsed: elapsed() }, "Agent storage initialized");
+  await lineageQuotas.accountForPersistedAgents((await agentStorage.list()).length > 0);
   await bootstrapWorkspaceRegistries({
     paseoHome: config.paseoHome,
     agentStorage,
@@ -1551,11 +1755,12 @@ export async function createPaseoDaemon(
     emitWorkspaceUpdatesForWorkspaceIds: emitWorkspaceUpdatesExternal,
     workspaceRegistry,
     projectRegistry,
-    createDirectoryWorkspace: async (cwd, title, projectId) => {
+    createDirectoryWorkspace: async (cwd, title, projectId, context) => {
       const workspace = await workspaceProvisioning.createWorkspaceForDirectory(
         cwd,
         title,
         projectId,
+        context,
       );
       await emitWorkspaceUpdatesExternal([workspace.workspaceId]);
       return workspace;
@@ -1592,7 +1797,7 @@ export async function createPaseoDaemon(
     resolveSpeakHandler: (agentId) => wsServer?.resolveVoiceSpeakHandler(agentId) ?? null,
     resolveCallerContext: (agentId) => wsServer?.resolveVoiceCallerContext(agentId) ?? null,
     logger,
-    publicReadBroker: dependencies.egress?.publicReadBroker ?? new PublicReadBroker(),
+    publicReadBroker,
     packageInstallBroker:
       dependencies.egress?.packageInstallBroker ?? installedEgressRuntime?.packageInstallBroker,
     gitPushBroker: dependencies.egress?.gitPushBroker ?? installedGitPushBroker,
@@ -1640,12 +1845,12 @@ export async function createPaseoDaemon(
       res: express.Response,
     ): Promise<void> => {
       const callerAgentIdRaw = req.query.callerAgentId;
-      const callerAgentId =
-        typeof callerAgentIdRaw === "string"
-          ? callerAgentIdRaw
-          : Array.isArray(callerAgentIdRaw) && typeof callerAgentIdRaw[0] === "string"
-            ? callerAgentIdRaw[0]
-            : null;
+      let callerAgentId: string | null = null;
+      if (typeof callerAgentIdRaw === "string") {
+        callerAgentId = callerAgentIdRaw;
+      } else if (Array.isArray(callerAgentIdRaw) && typeof callerAgentIdRaw[0] === "string") {
+        callerAgentId = callerAgentIdRaw[0];
+      }
       if (
         !callerAgentId ||
         !verifyAgentMcpAuthToken({
@@ -1930,6 +2135,7 @@ export async function createPaseoDaemon(
     // Freeze both ingress and registration before taking the agent closure snapshot.
     wsServer?.prepareForShutdown();
     agentManager.prepareForShutdown();
+    await authorizationEngine.releaseUnstartedChildReservations();
     await closeAllAgents(logger, agentManager);
     await agentManager.flushForShutdown().catch(() => undefined);
     await authorizationAudit.close();

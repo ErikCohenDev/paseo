@@ -11,11 +11,7 @@ import pino from "pino";
 
 import { withTimeout } from "../../utils/promise-timeout.js";
 import { hashDaemonPassword } from "../auth.js";
-import {
-  createPaseoDaemon,
-  type PaseoDaemon,
-  type PaseoDaemonConfig,
-} from "../bootstrap.js";
+import { createPaseoDaemon, type PaseoDaemon, type PaseoDaemonConfig } from "../bootstrap.js";
 import { createTestAgentClients } from "../test-utils/fake-agent-client.js";
 import type { PermissionPolicyLoadResult } from "./authorization/policy-loader.js";
 import type {
@@ -282,7 +278,9 @@ describe("agent MCP end-to-end (offline)", () => {
       agentStoragePath: path.join(paseoHome, "agents"),
     };
 
-    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }), { authorizationPolicy: MCP_TEST_AUTHORIZATION_POLICY });
+    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }), {
+      authorizationPolicy: MCP_TEST_AUTHORIZATION_POLICY,
+    });
     await daemon.start();
 
     const { client } = await createBoundMcpClient({
@@ -392,9 +390,7 @@ describe("agent MCP end-to-end (offline)", () => {
         args: {},
       });
       const payload = getStructuredContent(result);
-      expect(payload?.agents).toEqual([
-        expect.objectContaining({ id: agentId }),
-      ]);
+      expect(payload?.agents).toEqual([expect.objectContaining({ id: agentId })]);
 
       const approvalAttempt = await client.callTool({
         name: "respond_to_permission",
@@ -437,7 +433,9 @@ describe("agent MCP end-to-end (offline)", () => {
       agentStoragePath: path.join(paseoHome, "agents"),
     };
 
-    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }), { authorizationPolicy: MCP_TEST_AUTHORIZATION_POLICY });
+    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }), {
+      authorizationPolicy: MCP_TEST_AUTHORIZATION_POLICY,
+    });
     await daemon.start();
 
     const { client } = await createBoundMcpClient({
@@ -463,7 +461,11 @@ describe("agent MCP end-to-end (offline)", () => {
       agentClients: createMcpRecordingAgentClients(disabledRecorder),
       agentStoragePath: path.join(disabledPaseoHome, "agents"),
     };
-    const disabledDaemon = await createPaseoDaemon(disabledDaemonConfig, pino({ level: "silent" }), { authorizationPolicy: MCP_TEST_AUTHORIZATION_POLICY });
+    const disabledDaemon = await createPaseoDaemon(
+      disabledDaemonConfig,
+      pino({ level: "silent" }),
+      { authorizationPolicy: MCP_TEST_AUTHORIZATION_POLICY },
+    );
     await disabledDaemon.start();
 
     const { client: disabledClient } = await createBoundMcpClient({
@@ -553,7 +555,9 @@ describe("agent MCP end-to-end (offline)", () => {
       agentStoragePath: path.join(paseoHome, "agents"),
     };
 
-    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }), { authorizationPolicy: MCP_TEST_AUTHORIZATION_POLICY });
+    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }), {
+      authorizationPolicy: MCP_TEST_AUTHORIZATION_POLICY,
+    });
     await daemon.start();
 
     const { client } = await createBoundMcpClient({
@@ -615,7 +619,9 @@ describe("agent MCP end-to-end (offline)", () => {
       agentStoragePath: path.join(paseoHome, "agents"),
     };
 
-    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }), { authorizationPolicy: MCP_TEST_AUTHORIZATION_POLICY });
+    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }), {
+      authorizationPolicy: MCP_TEST_AUTHORIZATION_POLICY,
+    });
     await daemon.start();
 
     const { client } = await createBoundMcpClient({
@@ -798,7 +804,9 @@ describe("agent MCP end-to-end (offline)", () => {
       agentStoragePath: path.join(paseoHome, "agents"),
     };
 
-    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }), { authorizationPolicy: MCP_TEST_AUTHORIZATION_POLICY });
+    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }), {
+      authorizationPolicy: MCP_TEST_AUTHORIZATION_POLICY,
+    });
     await daemon.start();
 
     const { client } = await createBoundMcpClient({
@@ -864,7 +872,9 @@ describe("agent MCP end-to-end (offline)", () => {
       agentStoragePath: path.join(paseoHome, "agents"),
     };
 
-    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }), { authorizationPolicy: MCP_TEST_AUTHORIZATION_POLICY });
+    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }), {
+      authorizationPolicy: MCP_TEST_AUTHORIZATION_POLICY,
+    });
     await daemon.start();
 
     const { client } = await createBoundMcpClient({

@@ -64,7 +64,7 @@ function credential() {
 }
 
 function expectDestroyed(value: Uint8Array): void {
-  expect([...value]).toEqual(new Array(value.byteLength).fill(0));
+  expect([...value]).toEqual(Array.from({ length: value.byteLength }).fill(0));
 }
 
 function helperPath(execution: GitPushExecution): string {
@@ -111,7 +111,9 @@ describe("GitPushBroker", () => {
     const branchProtection = protection();
     const broker = new GitPushBroker(contained, branchProtection);
 
-    await expect(broker.execute(data.authorization, credential())).rejects.toThrow("changed after authorization");
+    await expect(broker.execute(data.authorization, credential())).rejects.toThrow(
+      "changed after authorization",
+    );
     expect(branchProtection.isProtected).not.toHaveBeenCalled();
     expect(contained.push).not.toHaveBeenCalled();
   });
@@ -126,7 +128,9 @@ describe("GitPushBroker", () => {
       await expect(access(ephemeralHelperPath)).resolves.toBeUndefined();
       expect(execution.executable).toBe("git");
       expect(execution.cwd).toBe(data.authorization.repositoryPath);
-      expect(execution.argv).toContain(`--force-with-lease=refs/heads/${data.authorization.branch}:${BEFORE_COMMIT}`);
+      expect(execution.argv).toContain(
+        `--force-with-lease=refs/heads/${data.authorization.branch}:${BEFORE_COMMIT}`,
+      );
       expect(execution.argv).toContain(`${AFTER_COMMIT}:refs/heads/${data.authorization.branch}`);
       expect(execution.argv.at(-2)).toBe("https://github.com/getpaseo/paseo.git");
       expect(execution.argv).not.toContain("origin");
@@ -196,17 +200,13 @@ describe("GitPushBroker", () => {
     const data = await fixture();
     expect(
       () =>
-        new GitPushBroker(
-          { ...sandbox(data.inspection), contained: false } as never,
-          protection(),
-        ),
+        new GitPushBroker({ ...sandbox(data.inspection), contained: false } as never, protection()),
     ).toThrow("sandbox is unavailable");
     expect(
       () =>
-        new GitPushBroker(
-          sandbox(data.inspection),
-          { protocol: "paseo-git-branch-protection-v1" } as never,
-        ),
+        new GitPushBroker(sandbox(data.inspection), {
+          protocol: "paseo-git-branch-protection-v1",
+        } as never),
     ).toThrow("resolver is unavailable");
   });
 });

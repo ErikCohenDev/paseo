@@ -13,6 +13,7 @@ import type {
   OmpThinkingLevel,
 } from "./rpc-types.js";
 import type { ProviderRuntimeSettings } from "../../provider-launch-config.js";
+import type { VerifiedLoopbackLease } from "../../containment/lease-receipt-verifier.js";
 
 export interface OmpRuntimeLaunch {
   cwd: string;
@@ -26,6 +27,8 @@ export interface OmpRuntimeLaunch {
   noSession?: boolean;
   systemPrompt?: string;
   extraArgs?: string[];
+  authorizationSessionId?: string;
+  agentId?: string;
 }
 
 export interface OmpStartSessionInput {
@@ -39,9 +42,12 @@ export interface OmpStartSessionInput {
   noSession?: boolean;
   systemPrompt?: string;
   extraArgs?: string[];
+  authorizationSessionId?: string;
+  agentId?: string;
 }
 
 export interface OmpRuntimeSession {
+  readonly verifiedLoopbackLease?: VerifiedLoopbackLease;
   onEvent(callback: (event: OmpRuntimeEvent) => void): () => void;
   prompt(
     message: string,
@@ -101,10 +107,13 @@ export function buildOmpLaunch(input: {
     cwd: input.session.cwd,
     argv,
     env:
-      input.runtimeSettings?.env || input.session.env
+      input.runtimeSettings?.env || input.session.env || input.session.authorizationSessionId
         ? {
             ...input.runtimeSettings?.env,
             ...input.session.env,
+            ...(input.session.authorizationSessionId
+              ? { PASEO_AUTHORIZATION_SESSION_ID: input.session.authorizationSessionId }
+              : {}),
           }
         : undefined,
     model: input.session.model,
@@ -115,6 +124,8 @@ export function buildOmpLaunch(input: {
     noSession: input.session.noSession,
     systemPrompt,
     extraArgs: input.session.extraArgs,
+    authorizationSessionId: input.session.authorizationSessionId,
+    agentId: input.session.agentId,
   };
 }
 
@@ -126,6 +137,10 @@ function appendOmpLaunchArgs(
 ): void {
   if (!hasModeFlag(argv)) {
     argv.push("--mode", protocolMode);
+  }
+  const extensionPath = session.env?.PASEO_OMP_EXTENSION_PATH;
+  if (extensionPath) {
+    argv.push("--extension", extensionPath);
   }
   if (session.extraArgs?.length) {
     argv.push(...session.extraArgs);

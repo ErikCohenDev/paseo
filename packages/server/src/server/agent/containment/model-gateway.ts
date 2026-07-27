@@ -17,6 +17,7 @@ export interface OmpModelGatewayEnvironment {
   PASEO_OMP_MODEL_GATEWAY_SOCKET?: string;
 }
 
+// eslint-disable-next-line complexity
 export function resolveOmpModelGateway(
   environment: OmpModelGatewayEnvironment,
   platform: NodeJS.Platform = process.platform,

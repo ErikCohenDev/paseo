@@ -244,7 +244,12 @@ function requireCommit(name: string, value: string): string {
 }
 
 function requireRemoteName(value: string): string {
-  if (typeof value !== "string" || !REMOTE_NAME_PATTERN.test(value) || value === "." || value === "..") {
+  if (
+    typeof value !== "string" ||
+    !REMOTE_NAME_PATTERN.test(value) ||
+    value === "." ||
+    value === ".."
+  ) {
     throw new GitPushDeniedError("Git remote name is invalid");
   }
   return value;
@@ -262,6 +267,7 @@ function requireBranch(value: string): string {
     value.includes("..") ||
     value.includes("@{") ||
     value.includes("//") ||
+    // eslint-disable-next-line no-control-regex
     /[\u0000-\u0020~^:?*[\\]/.test(value) ||
     value.split("/").some((component) => component.startsWith(".") || component.endsWith(".lock"))
   ) {
@@ -295,7 +301,13 @@ function canonicalRemoteUrl(rawUrl: string): string {
 }
 
 function requireRepositoryIdentity(value: string): string {
-  if (typeof value !== "string" || value.length === 0 || value.length > 1_024 || /[\u0000-\u001f]/.test(value)) {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > 1_024 ||
+    // eslint-disable-next-line no-control-regex
+    /[\u0000-\u001f]/.test(value)
+  ) {
     throw new GitPushDeniedError("Git repository identity is invalid");
   }
   return value;
@@ -373,7 +385,9 @@ async function startCredentialPipe(
   return { server, sockets };
 }
 
-async function stopCredentialPipe(pipe: { server: Server; sockets: Set<Socket> } | undefined): Promise<void> {
+async function stopCredentialPipe(
+  pipe: { server: Server; sockets: Set<Socket> } | undefined,
+): Promise<void> {
   if (!pipe) return;
   for (const socket of pipe.sockets) socket.destroy();
   await new Promise<void>((resolveClose) => pipe.server.close(() => resolveClose()));
@@ -442,12 +456,17 @@ export class GitPushBroker {
         actual,
       )
     ) {
-      throw new GitPushDeniedError("Git repository, remote, branch, or commit changed after authorization");
+      throw new GitPushDeniedError(
+        "Git repository, remote, branch, or commit changed after authorization",
+      );
     }
     return actual;
   }
 
-  async execute(authorization: GitPushAuthorization, credential: GitPushCredential): Promise<GitPushResult> {
+  async execute(
+    authorization: GitPushAuthorization,
+    credential: GitPushCredential,
+  ): Promise<GitPushResult> {
     let stateDirectory: string | undefined;
     let credentialPipe: { server: Server; sockets: Set<Socket> } | undefined;
     try {

@@ -96,6 +96,28 @@ describe("OMP CLI runtime", () => {
     });
   });
 
+  test("loads the attested harness extension and binds the authorization session", async () => {
+    const child = createOmpChild();
+    const launches: OmpRuntimeLaunch[] = [];
+    await createRuntime(child, launches).startSession({
+      cwd: "/workspace/project",
+      env: { PASEO_OMP_EXTENSION_PATH: "/controls/paseo-harness.ts" },
+      authorizationSessionId: "authorization-session-1",
+    });
+
+    expect(launches[0]?.argv).toEqual([
+      "omp",
+      "--mode",
+      "rpc",
+      "--extension",
+      "/controls/paseo-harness.ts",
+    ]);
+    expect(launches[0]?.env).toMatchObject({
+      PASEO_OMP_EXTENSION_PATH: "/controls/paseo-harness.ts",
+      PASEO_AUTHORIZATION_SESSION_ID: "authorization-session-1",
+    });
+  });
+
   test("accepts session state without thinkingLevel for non-reasoning models", async () => {
     const child = createOmpChild();
     // Models like cursor-grok-4.5-high-fast encode effort in the model ID, so

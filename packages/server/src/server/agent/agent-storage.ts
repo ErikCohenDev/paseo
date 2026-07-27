@@ -1,7 +1,9 @@
 import { promises as fs, type Dirent } from "node:fs";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
 import type { Logger } from "pino";
+import { RuntimeAttestationSchema } from "@getpaseo/protocol/authorization";
 
 import { writeJsonFileAtomic } from "../atomic-file.js";
 import { AgentFeatureSchema, AgentStatusSchema } from "../messages.js";
@@ -36,6 +38,8 @@ const PERSISTENCE_HANDLE_SCHEMA = z
 const STORED_AGENT_SCHEMA = z.object({
   id: z.string(),
   provider: z.string(),
+  providerSessionGeneration: z.string().uuid().optional(),
+  rootQuotaEpochId: z.string().uuid().optional(),
   cwd: z.string(),
   workspaceId: z.string().optional(),
   createdAt: z.string(),
@@ -58,6 +62,7 @@ const STORED_AGENT_SCHEMA = z.object({
     })
     .optional(),
   features: z.array(AgentFeatureSchema).optional(),
+  runtimeAttestation: RuntimeAttestationSchema.optional(),
   persistence: PERSISTENCE_HANDLE_SCHEMA,
   lastError: z.string().nullable().optional(),
   requiresAttention: z.boolean().optional(),
@@ -103,7 +108,12 @@ export class AgentStorage {
   }
 
   async initialize(): Promise<void> {
-    await this.load();
+    const records = await this.load();
+    await Promise.all(
+      records
+        .filter((record) => !record.rootQuotaEpochId)
+        .map((record) => this.queueRecordWrite({ ...record, rootQuotaEpochId: randomUUID() })),
+    );
   }
 
   async list(): Promise<StoredAgentRecord[]> {

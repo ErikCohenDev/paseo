@@ -10,6 +10,8 @@ import { generateWorkspaceId } from "./workspace-registry-model.js";
 import { backfillWorkspaceIdForLegacyAgents } from "./migrations/backfill-workspace-id.migration.js";
 import type { WorkspaceGitService } from "./workspace-git-service.js";
 import {
+  assertWorkspaceParentsAreDaemonOwned,
+  attestWorkspaceRoot,
   createPersistedProjectRecord,
   createPersistedWorkspaceRecord,
   type ProjectRegistry,
@@ -145,39 +147,46 @@ export async function bootstrapWorkspaceRegistries(options: {
     });
   }
 
-  await Promise.all(
-    workspaceUpsertInputs.flatMap(
-      ({ workspaceId, membership, workspaceCwd, createdAt, updatedAt }) => {
-        const projectRange = projectRanges.get(membership.projectKey) ?? {
-          createdAt: null,
-          updatedAt: null,
-        };
-        return [
-          options.workspaceRegistry.upsert(
-            createPersistedWorkspaceRecord({
-              workspaceId,
-              projectId: membership.projectKey,
-              cwd: workspaceCwd,
-              kind: membership.workspaceKind,
-              displayName: membership.workspaceDisplayName,
-              createdAt,
-              updatedAt,
-            }),
-          ),
-          options.projectRegistry.upsert(
-            createPersistedProjectRecord({
-              projectId: membership.projectKey,
-              rootPath: membership.projectRootPath,
-              kind: membership.projectKind,
-              displayName: membership.projectName,
-              createdAt: projectRange.createdAt ?? createdAt,
-              updatedAt: projectRange.updatedAt ?? updatedAt,
-            }),
-          ),
-        ];
-      },
+  const workspaceRecords = await Promise.all(
+    workspaceUpsertInputs.map(
+      async ({ workspaceId, membership, workspaceCwd, createdAt, updatedAt }) =>
+        createPersistedWorkspaceRecord({
+          workspaceId,
+          projectId: membership.projectKey,
+          cwd: workspaceCwd,
+          kind: membership.workspaceKind,
+          displayName: membership.workspaceDisplayName,
+          rootIdentity: await attestWorkspaceRoot({ workspaceId, rootPath: workspaceCwd }),
+          createdAt,
+          updatedAt,
+        }),
     ),
   );
+  assertWorkspaceParentsAreDaemonOwned(
+    workspaceRecords.flatMap((workspace) =>
+      workspace.rootIdentity ? [workspace.rootIdentity] : [],
+    ),
+  );
+
+  await Promise.all([
+    ...workspaceRecords.map((workspace) => options.workspaceRegistry.upsert(workspace)),
+    ...workspaceUpsertInputs.map(({ membership, createdAt, updatedAt }) => {
+      const projectRange = projectRanges.get(membership.projectKey) ?? {
+        createdAt: null,
+        updatedAt: null,
+      };
+      return options.projectRegistry.upsert(
+        createPersistedProjectRecord({
+          projectId: membership.projectKey,
+          rootPath: membership.projectRootPath,
+          kind: membership.projectKind,
+          displayName: membership.projectName,
+          createdAt: projectRange.createdAt ?? createdAt,
+          updatedAt: projectRange.updatedAt ?? updatedAt,
+        }),
+      );
+    }),
+  ]);
 
   await backfillWorkspaceIdForLegacyAgents(options);
 

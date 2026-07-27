@@ -1,8 +1,5 @@
 import type { AgentAttachment } from "./messages.js";
-import type {
-  AuthorizationResource,
-  AuthorizationRiskTier,
-} from "./authorization.js";
+import type { AuthorizationResource, AuthorizationRiskTier } from "./authorization.js";
 
 export type AgentProvider = string;
 
@@ -407,7 +404,13 @@ export function getAgentStreamEventTurnId(event: AgentStreamEvent): string | und
   return "turnId" in event ? event.turnId : undefined;
 }
 
-export type AgentPermissionRequestKind = "tool" | "plan" | "question" | "mode" | "capability" | "other";
+export type AgentPermissionRequestKind =
+  | "tool"
+  | "plan"
+  | "question"
+  | "mode"
+  | "capability"
+  | "other";
 
 export type AgentPermissionUpdate = AgentMetadata;
 

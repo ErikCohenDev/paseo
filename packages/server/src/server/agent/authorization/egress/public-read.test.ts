@@ -4,12 +4,14 @@ import type { MockedFunction } from "vitest";
 import { PublicReadBroker } from "./public-read.js";
 import type { PublicReadTransport, PublicReadTransportResponse } from "./public-read.js";
 
-function response(input: {
-  statusCode?: number;
-  headers?: Record<string, string>;
-  chunks?: readonly Uint8Array[];
-  close?: () => void;
-} = {}): PublicReadTransportResponse {
+function response(
+  input: {
+    statusCode?: number;
+    headers?: Record<string, string>;
+    chunks?: readonly Uint8Array[];
+    close?: () => void;
+  } = {},
+): PublicReadTransportResponse {
   return {
     statusCode: input.statusCode ?? 200,
     headers: input.headers ?? {},
@@ -30,6 +32,14 @@ const PUBLIC_ADDRESS = "93.184.216.34";
 
 function publicResolver() {
   return vi.fn(async () => [{ address: PUBLIC_ADDRESS, family: 4 as const }]);
+}
+
+async function rejectOnAbort({
+  signal,
+}: Parameters<PublicReadTransport["dispatch"]>[0]): Promise<PublicReadTransportResponse> {
+  return new Promise<PublicReadTransportResponse>((_resolve, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
 }
 
 describe("PublicReadBroker", () => {
@@ -77,7 +87,9 @@ describe("PublicReadBroker", () => {
     const http = transport(async () => response({ chunks: [Buffer.from("ok")] }));
     const broker = new PublicReadBroker({ resolveDns, transport: http });
 
-    await expect(broker.execute({ method: "GET", url: "https://rebind.test/" })).resolves.toMatchObject({
+    await expect(
+      broker.execute({ method: "GET", url: "https://rebind.test/" }),
+    ).resolves.toMatchObject({
       statusCode: 200,
       body: Buffer.from("ok"),
     });
@@ -90,7 +102,11 @@ describe("PublicReadBroker", () => {
   it("recanonicalizes every redirect and denies a private redirect target", async () => {
     const close = vi.fn();
     const http = transport(async () =>
-      response({ statusCode: 302, headers: { location: "http://private.test/secret#fragment" }, close }),
+      response({
+        statusCode: 302,
+        headers: { location: "http://private.test/secret#fragment" },
+        close,
+      }),
     );
     const broker = new PublicReadBroker({
       resolveDns: async (hostname) => [
@@ -101,9 +117,9 @@ describe("PublicReadBroker", () => {
       transport: http,
     });
 
-    await expect(broker.execute({ method: "GET", url: "https://public.test/start" })).rejects.toThrow(
-      "non-public address",
-    );
+    await expect(
+      broker.execute({ method: "GET", url: "https://public.test/start" }),
+    ).rejects.toThrow("non-public address");
     expect(http.dispatch).toHaveBeenCalledTimes(1);
     expect(close).toHaveBeenCalledOnce();
   });
@@ -119,28 +135,23 @@ describe("PublicReadBroker", () => {
       transport: http,
     });
 
-    await expect(broker.execute({ method: "GET", url: "https://public.test/data" })).rejects.toThrow(
-      "byte limit",
-    );
+    await expect(
+      broker.execute({ method: "GET", url: "https://public.test/data" }),
+    ).rejects.toThrow("byte limit");
     expect(close).toHaveBeenCalledOnce();
   });
 
   it("aborts a transport that exceeds the total timeout", async () => {
-    const http = transport(
-      async ({ signal }) =>
-        await new Promise<PublicReadTransportResponse>((_resolve, reject) => {
-          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-        }),
-    );
+    const http = transport(rejectOnAbort);
     const broker = new PublicReadBroker({
       timeoutMs: 10,
       resolveDns: publicResolver(),
       transport: http,
     });
 
-    await expect(broker.execute({ method: "HEAD", url: "https://public.test/slow" })).rejects.toThrow(
-      "timed out",
-    );
+    await expect(
+      broker.execute({ method: "HEAD", url: "https://public.test/slow" }),
+    ).rejects.toThrow("timed out");
   });
   it("does not dispatch when the caller signal is already aborted", async () => {
     const http = transport(async () => response());
@@ -153,10 +164,9 @@ describe("PublicReadBroker", () => {
         { method: "GET", url: "https://public.test/data" },
         { signal: controller.signal },
       ),
-    ).rejects.toThrow("caller canceled");
+    ).rejects.toThrow("Public read canceled");
     expect(http.dispatch).not.toHaveBeenCalled();
   });
-
 
   it.each([
     { method: "POST", url: "https://public.test/" },

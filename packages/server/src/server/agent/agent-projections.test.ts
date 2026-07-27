@@ -133,6 +133,7 @@ function createFeature(overrides: Partial<AgentFeature> = {}): AgentFeature {
 describe("toStoredAgentRecord", () => {
   it("captures lifecycle metadata, config, and persistence", () => {
     const agent = createManagedAgent({
+      providerSessionGeneration: "11111111-1111-4111-8111-111111111111",
       currentModeId: "focus",
       persistence: {
         provider: "claude",
@@ -146,6 +147,7 @@ describe("toStoredAgentRecord", () => {
     expect(record).toMatchObject({
       id: agent.id,
       provider: agent.provider,
+      providerSessionGeneration: "11111111-1111-4111-8111-111111111111",
       cwd: agent.cwd,
       title: "Refactor Agent",
       lastStatus: agent.lifecycle,

@@ -2,6 +2,8 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import type { Logger } from "pino";
 
 import type { ProviderRuntimeSettings } from "../../provider-launch-config.js";
+import { getContainedOmpPostlaunchVerification } from "../../containment/launcher.js";
+import type { VerifiedLoopbackLease } from "../../containment/lease-receipt-verifier.js";
 import { JsonlRpcProcess, type JsonlRpcLaunch } from "../jsonl-rpc-process.js";
 import {
   buildOmpLaunch,
@@ -74,14 +76,34 @@ export class OmpCliRuntime implements OmpRuntime {
       env: launch.env,
     };
     const spawn = this.spawnProcess;
+    let postlaunchVerification: Promise<VerifiedLoopbackLease | null> = Promise.resolve(null);
     const processOptions = {
       launch: processLaunch,
       logger: this.options.logger,
       diagnosticName: "OMP RPC",
-      ...(spawn ? { spawn: () => spawn(launch) } : {}),
+      ...(spawn
+        ? {
+            spawn: () => {
+              const child = spawn(launch);
+              postlaunchVerification = getContainedOmpPostlaunchVerification(child);
+              return child;
+            },
+          }
+        : {}),
     };
     const process = new JsonlRpcProcess(processOptions);
-    return new OmpCliRuntimeSession(process, this.commandsRpcName);
+    let verifiedLoopbackLease: VerifiedLoopbackLease | null;
+    try {
+      verifiedLoopbackLease = await postlaunchVerification;
+    } catch (error) {
+      await process.close(error instanceof Error ? error : new Error(String(error)));
+      throw error;
+    }
+    return new OmpCliRuntimeSession(
+      process,
+      this.commandsRpcName,
+      verifiedLoopbackLease ?? undefined,
+    );
   }
 }
 
@@ -92,6 +114,7 @@ class OmpCliRuntimeSession implements OmpRuntimeSession {
   constructor(
     private readonly process: JsonlRpcProcess,
     private readonly commandsRpcName: "get_available_commands",
+    readonly verifiedLoopbackLease: VerifiedLoopbackLease | undefined,
   ) {
     process.onMessage((message) => {
       const event = OmpRuntimeEventSchema.safeParse(message);

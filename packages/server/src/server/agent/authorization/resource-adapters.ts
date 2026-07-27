@@ -38,16 +38,22 @@ export function canonicalizeAgentResource(
 export function canonicalizeWorkspaceResource(input: {
   caller: AuthorizationEnvelope;
   workspaceId: string;
-  ownerAgentId: string;
+  createdByAgentId: string | null;
+  archivedAt: string | null;
+  operation: "archive" | "rename";
   protectionLevel?: ResourceProtectionLevel;
 }): AuthorizationResource {
+  const active = input.archivedAt === null;
+  const callerCreated = input.createdByAgentId === input.caller.agentId;
+  const owned =
+    active &&
+    (input.operation === "archive"
+      ? callerCreated && input.workspaceId !== input.caller.workspaceId
+      : input.workspaceId === input.caller.workspaceId || callerCreated);
   return {
     kind: "workspace",
     canonicalId: input.workspaceId,
-    scope:
-      input.workspaceId === input.caller.workspaceId && input.ownerAgentId === input.caller.agentId
-        ? "OWNED"
-        : "UNOWNED",
+    scope: owned ? "OWNED" : "UNOWNED",
     protectionLevel: input.protectionLevel ?? "STANDARD",
   };
 }

@@ -5,10 +5,7 @@ import { AGENT_LIFECYCLE_STATUSES } from "./agent-lifecycle.js";
 import { MAX_EXPLICIT_AGENT_TITLE_CHARS } from "./agent-title-limits.js";
 import { AgentProviderSchema } from "./provider-manifest.js";
 import { TOOL_CALL_ICON_NAMES } from "./agent-types.js";
-import {
-  AuthorizationResourceSchema,
-  AuthorizationRiskTierSchema,
-} from "./authorization.js";
+import { AuthorizationResourceSchema, AuthorizationRiskTierSchema } from "./authorization.js";
 import {
   ChatCreateRequestSchema,
   ChatListRequestSchema,

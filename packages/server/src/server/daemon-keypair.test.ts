@@ -1,9 +1,9 @@
-import { chmodSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, test } from "vitest";
 
-import { loadOrCreateDaemonKeyPair } from "./daemon-keypair.js";
+import { loadDaemonKeyPair, loadOrCreateDaemonKeyPair } from "./daemon-keypair.js";
 import { PRIVATE_FILE_MODE } from "./private-files.js";
 
 const MODE_MASK = 0o777;
@@ -42,6 +42,29 @@ describe.skipIf(process.platform === "win32")("daemon keypair file permissions",
       expect(modeOf(keypairPath)).toBe(PRIVATE_FILE_MODE);
     } finally {
       rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("read-only loading validates the canonical pair without rewriting it", async () => {
+    const home = createTempHome();
+    const otherHome = createTempHome();
+    const keypairPath = path.join(home, "daemon-keypair.json");
+    try {
+      await loadOrCreateDaemonKeyPair(home);
+      await loadOrCreateDaemonKeyPair(otherHome);
+      const before = readFileSync(keypairPath);
+      expect(loadDaemonKeyPair(home).publicKeyB64).toBe(JSON.parse(before.toString()).publicKeyB64);
+      expect(readFileSync(keypairPath)).toEqual(before);
+
+      const own = JSON.parse(before.toString());
+      const other = JSON.parse(readFileSync(path.join(otherHome, "daemon-keypair.json"), "utf8"));
+      writeFileSync(keypairPath, JSON.stringify({ ...own, publicKeyB64: other.publicKeyB64 }), {
+        mode: PRIVATE_FILE_MODE,
+      });
+      expect(() => loadDaemonKeyPair(home)).toThrow("does not match");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+      rmSync(otherHome, { recursive: true, force: true });
     }
   });
 });

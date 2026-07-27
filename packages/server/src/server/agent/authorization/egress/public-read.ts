@@ -2,6 +2,10 @@ import { lookup as dnsLookup } from "node:dns/promises";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { BlockList, isIP } from "node:net";
+import type {
+  PublicReadExecutionContext,
+  PublicReadUsageStore,
+} from "./public-read-usage-store.js";
 
 export type PublicReadMethod = "GET" | "HEAD";
 
@@ -55,6 +59,7 @@ export interface PublicReadBrokerOptions {
   maxRedirects?: number;
   resolveDns?: PublicReadDnsResolver;
   transport?: PublicReadTransport;
+  usageStore?: PublicReadUsageStore;
 }
 
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -150,7 +155,8 @@ export function isPublicAddress(address: string, family?: 4 | 6): boolean {
 }
 
 async function defaultResolveDns(hostname: string): Promise<readonly ResolvedPublicAddress[]> {
-  const unwrappedHostname = hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
+  const unwrappedHostname =
+    hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
   const directFamily = isIP(unwrappedHostname);
   if (directFamily !== 0) {
     return [{ address: unwrappedHostname, family: directFamily as 4 | 6 }];
@@ -197,7 +203,9 @@ function firstHeader(
 }
 
 function abortError(signal: AbortSignal): Error {
-  return signal.reason instanceof Error ? signal.reason : new PublicReadDeniedError("Public read canceled");
+  return signal.reason instanceof PublicReadDeniedError
+    ? signal.reason
+    : new PublicReadDeniedError("Public read canceled");
 }
 
 async function awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -215,6 +223,7 @@ export class PublicReadBroker {
   private readonly maxRedirects: number;
   private readonly resolveDns: PublicReadDnsResolver;
   private readonly transport: PublicReadTransport;
+  private readonly usageStore: PublicReadUsageStore | null;
 
   constructor(options: PublicReadBrokerOptions = {}) {
     this.maxResponseBytes = boundedInteger(
@@ -222,7 +231,11 @@ export class PublicReadBroker {
       options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES,
       HARD_MAX_RESPONSE_BYTES,
     );
-    this.timeoutMs = boundedInteger("timeoutMs", options.timeoutMs ?? DEFAULT_TIMEOUT_MS, HARD_MAX_TIMEOUT_MS);
+    this.timeoutMs = boundedInteger(
+      "timeoutMs",
+      options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      HARD_MAX_TIMEOUT_MS,
+    );
     if (this.timeoutMs === 0) throw new TypeError("timeoutMs must be greater than zero");
     this.maxRedirects = boundedInteger(
       "maxRedirects",
@@ -231,14 +244,34 @@ export class PublicReadBroker {
     );
     this.resolveDns = options.resolveDns ?? defaultResolveDns;
     this.transport = options.transport ?? new NodePublicReadTransport();
+    this.usageStore = options.usageStore ?? null;
   }
 
   canonicalize(request: PublicReadRequest): PublicReadCanonicalFacts {
     return canonicalizePublicRead(request);
   }
 
-  async execute(request: PublicReadRequest, options: { signal?: AbortSignal } = {}): Promise<PublicReadResult> {
+  /* eslint-disable complexity, max-depth */
+  async execute(
+    request: PublicReadRequest,
+    options: { signal?: AbortSignal } & Partial<PublicReadExecutionContext> = {},
+  ): Promise<PublicReadResult> {
     const initialFacts = this.canonicalize(request);
+    const reservation = this.usageStore
+      ? await this.usageStore.reserve({
+          sessionId: options.sessionId ?? "",
+          providerSessionGeneration: options.providerSessionGeneration ?? "",
+          requestId: options.requestId ?? "",
+          signal: options.signal,
+        })
+      : null;
+    const responseLimit = Math.min(
+      this.maxResponseBytes,
+      reservation?.allowanceBytes ?? this.maxResponseBytes,
+    );
+    let receivedBytes = 0;
+    let transportOverreadBytes = 0;
+    let settled = false;
     const controller = new AbortController();
     const onExternalAbort = () => controller.abort(options.signal?.reason);
     if (options.signal?.aborted) {
@@ -253,7 +286,10 @@ export class PublicReadBroker {
     try {
       let currentUrl = initialFacts.url;
       for (let redirectCount = 0; ; redirectCount += 1) {
-        const canonicalFacts = canonicalizePublicRead({ method: initialFacts.method, url: currentUrl });
+        const canonicalFacts = canonicalizePublicRead({
+          method: initialFacts.method,
+          url: currentUrl,
+        });
         const hostname = new URL(canonicalFacts.url).hostname;
         const addresses = await awaitWithAbort(this.resolveDns(hostname), controller.signal);
         if (
@@ -295,23 +331,38 @@ export class PublicReadBroker {
             if (declaredBytes > this.maxResponseBytes) {
               throw new PublicReadDeniedError("Public read response exceeds byte limit");
             }
+            if (declaredBytes > responseLimit) {
+              throw new PublicReadDeniedError("Public read response exceeds byte limit");
+            }
           }
 
           const chunks: Uint8Array[] = [];
-          let receivedBytes = 0;
+          receivedBytes = 0;
           const iterator = response.body[Symbol.asyncIterator]();
           while (true) {
             const next = await awaitWithAbort(iterator.next(), controller.signal);
             if (next.done) break;
-            receivedBytes += next.value.byteLength;
-            if (receivedBytes > this.maxResponseBytes) {
+            const remaining = responseLimit - receivedBytes;
+            if (next.value.byteLength > remaining) {
+              transportOverreadBytes += next.value.byteLength;
+              if (transportOverreadBytes > 64 * 1024) {
+                throw new PublicReadDeniedError("Public read transport overread limit exceeded");
+              }
               throw new PublicReadDeniedError("Public read response exceeds byte limit");
             }
+            receivedBytes += next.value.byteLength;
             if (initialFacts.method === "GET") chunks.push(next.value);
           }
 
-          const body = initialFacts.method === "HEAD" ? new Uint8Array() : Buffer.concat(chunks, receivedBytes);
+          const body =
+            initialFacts.method === "HEAD"
+              ? new Uint8Array()
+              : Buffer.concat(chunks, receivedBytes);
           const contentType = firstHeader(response.headers, "content-type");
+          if (reservation) {
+            await reservation.commit({ deliveredBytes: receivedBytes, transportOverreadBytes });
+            settled = true;
+          }
           return {
             method: initialFacts.method,
             url: canonicalFacts.url,
@@ -323,9 +374,16 @@ export class PublicReadBroker {
           response.close();
         }
       }
+    } catch (error) {
+      if (error instanceof PublicReadDeniedError) throw error;
+      throw new PublicReadDeniedError("Public read transport failed");
     } finally {
       clearTimeout(timeout);
+      if (reservation && !settled) {
+        await reservation.commit({ deliveredBytes: receivedBytes, transportOverreadBytes });
+      }
       options.signal?.removeEventListener("abort", onExternalAbort);
     }
   }
+  /* eslint-enable complexity, max-depth */
 }

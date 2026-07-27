@@ -21,6 +21,8 @@ export interface DeriveAuthorizationEnvelopeInput {
   policyDigest: string;
   agentId: string;
   sessionId: string;
+  providerSessionGeneration?: string;
+  rootQuotaEpochId?: string;
   provider: string;
   workspaceId: string;
   workspaceRoot: string;
@@ -58,7 +60,15 @@ export async function deriveAuthorizationEnvelope(
       assertSameOrDescendant(input.parent.workspaceRoot, workspaceRoot, "Child workspace root");
     }
   }
+  if (
+    input.parent?.rootQuotaEpochId &&
+    input.rootQuotaEpochId &&
+    input.parent.rootQuotaEpochId !== input.rootQuotaEpochId
+  ) {
+    throw new Error("Child root quota epoch must match its parent");
+  }
 
+  const rootQuotaEpochId = input.parent?.rootQuotaEpochId ?? input.rootQuotaEpochId;
   const parentActions = input.parent ? new Set(input.parent.allowedActions) : null;
   const allowedActions = input.admission.allowedActions.filter(
     (action) => parentActions === null || parentActions.has(action),
@@ -68,9 +78,13 @@ export async function deriveAuthorizationEnvelope(
     policyDigest: input.policyDigest,
     agentId: input.agentId,
     sessionId: input.sessionId,
+    ...(input.providerSessionGeneration
+      ? { providerSessionGeneration: input.providerSessionGeneration }
+      : {}),
     provider: input.provider,
     protocol: input.admission.protocol,
     profile: input.admission.profile,
+    ...(rootQuotaEpochId ? { rootQuotaEpochId } : {}),
     parentAgentId: input.parent?.agentId ?? null,
     lineage: input.parent ? [...input.parent.lineage, input.agentId] : [input.agentId],
     workspaceId: input.workspaceId,

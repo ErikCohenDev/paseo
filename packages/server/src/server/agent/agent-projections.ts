@@ -72,6 +72,8 @@ export function toStoredAgentRecord(
   return {
     id: agent.id,
     provider: agent.provider,
+    providerSessionGeneration: agent.providerSessionGeneration,
+    rootQuotaEpochId: agent.rootQuotaEpochId,
     cwd: agent.cwd,
     workspaceId: agent.workspaceId,
     createdAt,
@@ -85,6 +87,7 @@ export function toStoredAgentRecord(
     config: config ?? null,
     runtimeInfo,
     features: normalizeFeatures(agent.features),
+    runtimeAttestation: agent.runtimeAttestation,
     persistence,
     lastError: agent.lastError ?? undefined,
     requiresAttention: agent.attention.requiresAttention,

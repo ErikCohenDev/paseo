@@ -533,8 +533,7 @@ describe("session permission provenance", () => {
     const respondToPermission = vi.fn().mockResolvedValue(undefined);
     const session = createSessionForTest({
       agentManager: { respondToPermission },
-      resolveHumanApprovalContext: (candidate) =>
-        candidate === source ? approvalContext : null,
+      resolveHumanApprovalContext: (candidate) => (candidate === source ? approvalContext : null),
     });
 
     await session.handleMessage(permissionResponse, source);

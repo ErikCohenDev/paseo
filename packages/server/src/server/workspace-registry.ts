@@ -1,4 +1,5 @@
 import { promises as fs } from "node:fs";
+import { dirname, resolve } from "node:path";
 
 import type { Logger } from "pino";
 import { z } from "zod";
@@ -26,6 +27,15 @@ const PersistedProjectRecordSchema = z.object({
   createdAt: z.string(),
   updatedAt: z.string(),
   archivedAt: z.string().nullable(),
+});
+
+const UNSIGNED_DECIMAL = /^(?:0|[1-9]\d*)$/;
+
+const WorkspaceRootIdentitySchema = z.object({
+  workspaceId: z.string().min(1),
+  canonicalRoot: z.string().min(1),
+  device: z.string().regex(UNSIGNED_DECIMAL),
+  inode: z.string().regex(UNSIGNED_DECIMAL),
 });
 
 const PersistedWorkspaceRecordSchema = z.object({
@@ -65,6 +75,15 @@ const PersistedWorkspaceRecordSchema = z.object({
     .transform((value) => value ?? null),
   isPaseoOwnedWorktree: z.boolean().default(false),
   mainRepoRoot: z.string().nullable().default(null),
+  createdByAgentId: z
+    .string()
+    .min(1)
+    .nullable()
+    .optional()
+    .transform((value) => value ?? null),
+  rootIdentity: WorkspaceRootIdentitySchema.nullable()
+    .optional()
+    .transform((value) => value ?? null),
   createdAt: z.string(),
   updatedAt: z.string(),
   archivedAt: z.string().nullable(),
@@ -77,6 +96,64 @@ const PersistedWorkspaceRecordSchema = z.object({
 
 export type PersistedProjectRecord = z.infer<typeof PersistedProjectRecordSchema>;
 export type PersistedWorkspaceRecord = z.infer<typeof PersistedWorkspaceRecordSchema>;
+
+export interface WorkspaceRootIdentity {
+  readonly workspaceId: string;
+  readonly canonicalRoot: string;
+  readonly device: string;
+  readonly inode: string;
+}
+
+export function workspaceFilesystemRoot(record: PersistedWorkspaceRecord): string {
+  return record.worktreeRoot ?? record.cwd;
+}
+
+export async function attestWorkspaceRoot(input: {
+  workspaceId: string;
+  rootPath: string;
+}): Promise<WorkspaceRootIdentity> {
+  if (typeof process.getuid !== "function") {
+    throw new Error("Workspace root ownership cannot be verified on this platform");
+  }
+  const requestedRoot = resolve(input.rootPath);
+  const stats = await fs.lstat(requestedRoot, { bigint: true });
+  if (stats.isSymbolicLink() || !stats.isDirectory()) {
+    throw new Error(`Workspace root is not a non-symlink directory: ${requestedRoot}`);
+  }
+  if (stats.uid !== BigInt(process.getuid())) {
+    throw new Error(`Workspace root is not owned by the daemon user: ${requestedRoot}`);
+  }
+  const canonicalRoot = await fs.realpath(requestedRoot);
+  if (canonicalRoot !== requestedRoot) {
+    throw new Error(`Workspace root is aliased: ${requestedRoot}`);
+  }
+  return {
+    workspaceId: input.workspaceId,
+    canonicalRoot,
+    device: stats.dev.toString(10),
+    inode: stats.ino.toString(10),
+  };
+}
+
+export async function verifyWorkspaceRootIdentity(
+  record: PersistedWorkspaceRecord,
+): Promise<WorkspaceRootIdentity> {
+  if (!record.rootIdentity) {
+    throw new Error(`Workspace root identity is unavailable: ${record.workspaceId}`);
+  }
+  const current = await attestWorkspaceRoot({
+    workspaceId: record.workspaceId,
+    rootPath: record.rootIdentity.canonicalRoot,
+  });
+  if (
+    current.canonicalRoot !== record.rootIdentity.canonicalRoot ||
+    current.device !== record.rootIdentity.device ||
+    current.inode !== record.rootIdentity.inode
+  ) {
+    throw new Error(`Workspace root identity changed: ${record.workspaceId}`);
+  }
+  return current;
+}
 
 export interface WorkspaceMutation {
   kind: "upsert" | "archive" | "remove";
@@ -125,6 +202,7 @@ export interface WorkspaceRegistry {
   upsert(record: PersistedWorkspaceRecord, context?: WorkspaceMutationContext): Promise<void>;
   archive(workspaceId: string, archivedAt: string): Promise<void>;
   remove(workspaceId: string): Promise<void>;
+  isWritableReady?(): boolean;
   /** Central lifecycle seam for daemon-global workspace observers. */
   subscribeToMutations?(
     listener: (mutation: WorkspaceMutation) => void | Promise<void>,
@@ -134,13 +212,14 @@ export interface WorkspaceRegistry {
 type RegistryRecord = PersistedProjectRecord | PersistedWorkspaceRecord;
 
 class FileBackedRegistry<TRecord extends RegistryRecord> {
-  private readonly filePath: string;
-  private readonly logger: Logger;
+  protected readonly filePath: string;
+  protected readonly logger: Logger;
   private readonly schema: z.ZodType<TRecord, unknown>;
   private readonly getId: (record: TRecord) => string;
   private loaded = false;
+  private loadError: unknown = null;
   private readonly cache = new Map<string, TRecord>();
-  private persistQueue: Promise<void> = Promise.resolve();
+  private mutationQueue: Promise<void> = Promise.resolve();
 
   constructor(options: {
     filePath: string;
@@ -182,22 +261,23 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
   }
 
   async upsert(record: TRecord): Promise<void> {
-    await this.load();
     const parsed = this.schema.parse(record);
-    this.cache.set(this.getId(parsed), parsed);
-    await this.enqueuePersist();
+    await this.commitMutation(() => {
+      const records = new Map(this.cache);
+      records.set(this.getId(parsed), parsed);
+      return { records, result: undefined };
+    });
   }
 
   async update(id: string, updater: (record: TRecord) => TRecord): Promise<TRecord | null> {
-    await this.load();
-    const existing = this.cache.get(id);
-    if (!existing) {
-      return null;
-    }
-    const next = this.schema.parse(updater(existing));
-    this.cache.set(id, next);
-    await this.enqueuePersist();
-    return next;
+    return this.commitMutation(() => {
+      const existing = this.cache.get(id);
+      if (!existing) return { records: null, result: null };
+      const next = this.schema.parse(updater(existing));
+      const records = new Map(this.cache);
+      records.set(id, next);
+      return { records, result: next };
+    });
   }
 
   async archive(id: string, archivedAt: string): Promise<void> {
@@ -205,30 +285,11 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
   }
 
   protected async archiveIfPresent(id: string, archivedAt: string): Promise<TRecord | null> {
-    await this.load();
-    const existing = this.cache.get(id);
-    if (!existing) return null;
-    return this.persistArchive(existing, archivedAt);
+    return this.commitMutation(() => this.planArchive(id, archivedAt, false));
   }
 
   protected async archiveIfActive(id: string, archivedAt: string): Promise<TRecord | null> {
-    await this.load();
-    const existing = this.cache.get(id);
-    if (!existing || existing.archivedAt) {
-      return null;
-    }
-    return this.persistArchive(existing, archivedAt);
-  }
-
-  private async persistArchive(existing: TRecord, archivedAt: string): Promise<TRecord> {
-    const next = this.schema.parse({
-      ...existing,
-      updatedAt: archivedAt,
-      archivedAt,
-    });
-    this.cache.set(this.getId(next), next);
-    await this.enqueuePersist();
-    return next;
+    return this.commitMutation(() => this.planArchive(id, archivedAt, true));
   }
 
   async remove(id: string): Promise<void> {
@@ -236,14 +297,63 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
   }
 
   protected async removeIfPresent(id: string): Promise<TRecord | null> {
-    await this.load();
+    return this.commitMutation(() => {
+      const existing = this.cache.get(id);
+      if (!existing) return { records: null, result: null };
+      const records = new Map(this.cache);
+      records.delete(id);
+      return { records, result: existing };
+    });
+  }
+
+  protected registryLoadError(): unknown {
+    return this.loadError;
+  }
+
+  protected async replaceAll(records: TRecord[]): Promise<void> {
+    const parsed = records.map((record) => this.schema.parse(record));
+    await this.commitMutation(() => ({
+      records: new Map(parsed.map((record) => [this.getId(record), record])),
+      result: undefined,
+    }));
+  }
+
+  private planArchive(
+    id: string,
+    archivedAt: string,
+    activeOnly: boolean,
+  ): { records: Map<string, TRecord> | null; result: TRecord | null } {
     const existing = this.cache.get(id);
-    if (!existing) {
-      return null;
+    if (!existing || (activeOnly && existing.archivedAt)) {
+      return { records: null, result: null };
     }
-    this.cache.delete(id);
-    await this.enqueuePersist();
-    return existing;
+    const next = this.schema.parse({
+      ...existing,
+      updatedAt: archivedAt,
+      archivedAt,
+    });
+    const records = new Map(this.cache);
+    records.set(this.getId(next), next);
+    return { records, result: next };
+  }
+
+  private async commitMutation<TResult>(
+    plan: () => { records: Map<string, TRecord> | null; result: TResult },
+  ): Promise<TResult> {
+    await this.load();
+    const execute = this.mutationQueue.then(async () => {
+      const mutation = plan();
+      if (mutation.records === null) return mutation.result;
+      await writeJsonFileAtomic(this.filePath, Array.from(mutation.records.values()));
+      this.cache.clear();
+      for (const [id, record] of mutation.records) this.cache.set(id, record);
+      return mutation.result;
+    });
+    this.mutationQueue = execute.then(
+      () => undefined,
+      () => undefined,
+    );
+    return execute;
   }
 
   private async load(): Promise<void> {
@@ -261,21 +371,11 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== "ENOENT") {
+        this.loadError = error;
         this.logger.error({ err: error, filePath: this.filePath }, "Failed to load registry file");
       }
     }
     this.loaded = true;
-  }
-
-  private async persist(): Promise<void> {
-    const records = Array.from(this.cache.values());
-    await writeJsonFileAtomic(this.filePath, records);
-  }
-
-  private async enqueuePersist(): Promise<void> {
-    const nextPersist = this.persistQueue.then(() => this.persist());
-    this.persistQueue = nextPersist.catch(() => {});
-    await nextPersist;
   }
 }
 
@@ -312,7 +412,7 @@ export class FileBackedProjectRegistry
   }): Promise<PersistedProjectRecord> {
     const previous = this.allocationQueue;
     let release!: () => void;
-    this.allocationQueue = new Promise<void>((resolve) => (release = resolve));
+    this.allocationQueue = new Promise<void>((settled) => (release = settled));
     await previous;
     try {
       const active = (await this.list())
@@ -387,10 +487,36 @@ export class FileBackedProjectRegistry
   }
 }
 
+function pathIsWithin(root: string, candidate: string): boolean {
+  const normalizedRoot = resolve(root);
+  const normalizedCandidate = resolve(candidate);
+  return (
+    normalizedCandidate === normalizedRoot ||
+    normalizedCandidate.startsWith(`${normalizedRoot}${process.platform === "win32" ? "\\" : "/"}`)
+  );
+}
+
+export function assertWorkspaceParentsAreDaemonOwned(
+  identities: readonly WorkspaceRootIdentity[],
+): void {
+  for (const identity of identities) {
+    const parent = dirname(identity.canonicalRoot);
+    for (const writableRoot of identities) {
+      if (pathIsWithin(writableRoot.canonicalRoot, parent)) {
+        throw new Error(
+          `Workspace parent is inside a contained writable root: ${identity.workspaceId}`,
+        );
+      }
+    }
+  }
+}
+
 export class FileBackedWorkspaceRegistry
   extends FileBackedRegistry<PersistedWorkspaceRecord>
   implements WorkspaceRegistry
 {
+  private writableReady = false;
+  private initialized = false;
   private readonly mutationListeners = new Set<
     (mutation: WorkspaceMutation) => void | Promise<void>
   >();
@@ -405,6 +531,54 @@ export class FileBackedWorkspaceRegistry
     });
   }
 
+  override async initialize(): Promise<void> {
+    if (this.initialized) return;
+    await super.initialize();
+    this.initialized = true;
+    if (this.registryLoadError() !== null) return;
+    try {
+      const records = await this.list();
+      const migrated: PersistedWorkspaceRecord[] = [];
+      let changed = false;
+      for (const record of records) {
+        if (record.archivedAt !== null) {
+          migrated.push(record);
+          continue;
+        }
+        if (record.rootIdentity) {
+          if (record.rootIdentity.workspaceId !== record.workspaceId) {
+            throw new Error(`Workspace root identity id mismatch: ${record.workspaceId}`);
+          }
+          await verifyWorkspaceRootIdentity(record);
+          migrated.push(record);
+          continue;
+        }
+        const rootIdentity = await attestWorkspaceRoot({
+          workspaceId: record.workspaceId,
+          rootPath: workspaceFilesystemRoot(record),
+        });
+        migrated.push({ ...record, rootIdentity });
+        changed = true;
+      }
+      assertWorkspaceParentsAreDaemonOwned(
+        migrated.flatMap((record) =>
+          record.archivedAt === null && record.rootIdentity ? [record.rootIdentity] : [],
+        ),
+      );
+      if (changed) await this.replaceAll(migrated);
+      this.writableReady = true;
+    } catch (error) {
+      this.logger.error(
+        { err: error, filePath: this.filePath },
+        "Workspace root identity migration failed; writable admission is disabled",
+      );
+    }
+  }
+
+  isWritableReady(): boolean {
+    return this.writableReady;
+  }
+
   subscribeToMutations(
     listener: (mutation: WorkspaceMutation) => void | Promise<void>,
   ): () => void {
@@ -416,7 +590,14 @@ export class FileBackedWorkspaceRegistry
     workspaceId: string,
     updater: (record: PersistedWorkspaceRecord) => PersistedWorkspaceRecord,
   ): Promise<PersistedWorkspaceRecord | null> {
-    const workspace = await super.update(workspaceId, updater);
+    const workspace = await super.update(workspaceId, (existing) => {
+      const proposed = updater(existing);
+      return {
+        ...proposed,
+        createdByAgentId: existing.createdByAgentId,
+        rootIdentity: existing.rootIdentity,
+      };
+    });
     if (workspace) {
       await this.notifyMutation({ kind: "upsert", workspaceId, workspace });
     }
@@ -427,6 +608,9 @@ export class FileBackedWorkspaceRegistry
     record: PersistedWorkspaceRecord,
     context?: WorkspaceMutationContext,
   ): Promise<void> {
+    if (record.archivedAt === null && record.rootIdentity === null) {
+      this.writableReady = false;
+    }
     await super.upsert(record);
     await this.notifyMutation({
       kind: "upsert",
@@ -486,6 +670,8 @@ export function createPersistedWorkspaceRecord(input: {
   baseBranch?: string | null;
   isPaseoOwnedWorktree?: boolean;
   mainRepoRoot?: string | null;
+  createdByAgentId?: string | null;
+  rootIdentity?: WorkspaceRootIdentity | null;
   createdAt: string;
   updatedAt: string;
   archivedAt?: string | null;
@@ -499,6 +685,8 @@ export function createPersistedWorkspaceRecord(input: {
     baseBranch: input.baseBranch ?? null,
     isPaseoOwnedWorktree: input.isPaseoOwnedWorktree ?? false,
     mainRepoRoot: input.mainRepoRoot ?? null,
+    createdByAgentId: input.createdByAgentId ?? null,
+    rootIdentity: input.rootIdentity ?? null,
     archivedAt: input.archivedAt ?? null,
     pinnedAt: input.pinnedAt ?? null,
   });

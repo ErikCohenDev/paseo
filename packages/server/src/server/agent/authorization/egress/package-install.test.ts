@@ -55,20 +55,25 @@ function sandbox(
 }
 
 describe("PackageInstallBroker", () => {
-  it.each(["manifest", "lockfile"] as const)("denies %s drift before dispatch", async (changedFile) => {
-    const fixture = await workspace();
-    const contained = sandbox();
-    const broker = new PackageInstallBroker(contained);
-    await writeFile(
-      join(fixture.root, changedFile === "manifest" ? "package.json" : "package-lock.json"),
-      changedFile === "manifest"
-        ? '{"name":"changed","version":"1.0.0"}\n'
-        : '{"name":"changed","lockfileVersion":3,"packages":{}}\n',
-    );
+  it.each(["manifest", "lockfile"] as const)(
+    "denies %s drift before dispatch",
+    async (changedFile) => {
+      const fixture = await workspace();
+      const contained = sandbox();
+      const broker = new PackageInstallBroker(contained);
+      await writeFile(
+        join(fixture.root, changedFile === "manifest" ? "package.json" : "package-lock.json"),
+        changedFile === "manifest"
+          ? '{"name":"changed","version":"1.0.0"}\n'
+          : '{"name":"changed","lockfileVersion":3,"packages":{}}\n',
+      );
 
-    await expect(broker.execute(fixture.authorization)).rejects.toThrow("changed after authorization");
-    expect(contained.run).not.toHaveBeenCalled();
-  });
+      await expect(broker.execute(fixture.authorization)).rejects.toThrow(
+        "changed after authorization",
+      );
+      expect(contained.run).not.toHaveBeenCalled();
+    },
+  );
 
   it("denies lifecycle scripts before dispatch", async () => {
     const fixture = await workspace();
@@ -105,7 +110,9 @@ describe("PackageInstallBroker", () => {
       expect(execution.environment).not.toHaveProperty("NPM_TOKEN");
       expect(await readFile(execution.environment.npm_config_userconfig, "utf8")).toBe("");
       expect(await readFile(join(execution.cwd, "package.json"), "utf8")).toBe(fixture.manifest);
-      expect(await readFile(join(execution.cwd, "package-lock.json"), "utf8")).toBe(fixture.lockfile);
+      expect(await readFile(join(execution.cwd, "package-lock.json"), "utf8")).toBe(
+        fixture.lockfile,
+      );
       await mkdir(join(execution.cwd, "node_modules"));
       await writeFile(join(execution.cwd, "node_modules", "installed.txt"), "contained");
     });
@@ -115,7 +122,9 @@ describe("PackageInstallBroker", () => {
       completed: true,
       lifecycleScripts: "disabled",
     });
-    expect(await readFile(join(fixture.root, "node_modules", "installed.txt"), "utf8")).toBe("contained");
+    expect(await readFile(join(fixture.root, "node_modules", "installed.txt"), "utf8")).toBe(
+      "contained",
+    );
     expect(run).toHaveBeenCalledOnce();
   });
 
@@ -154,7 +163,9 @@ describe("PackageInstallBroker", () => {
     });
     const broker = new PackageInstallBroker(sandbox(run));
 
-    await expect(broker.execute(fixture.authorization)).rejects.toThrow("changed its authorized inputs");
+    await expect(broker.execute(fixture.authorization)).rejects.toThrow(
+      "changed its authorized inputs",
+    );
   });
 
   it.each([
@@ -185,9 +196,9 @@ describe("PackageInstallBroker", () => {
     const configured = await workspace();
     const configuredSandbox = sandbox();
     await writeFile(join(configured.root, ".npmrc"), "//registry.npmjs.org/:_authToken=secret");
-    await expect(new PackageInstallBroker(configuredSandbox).execute(configured.authorization)).rejects.toThrow(
-      "not bound",
-    );
+    await expect(
+      new PackageInstallBroker(configuredSandbox).execute(configured.authorization),
+    ).rejects.toThrow("not bound");
     expect(configuredSandbox.run).not.toHaveBeenCalled();
 
     const external = await workspace();

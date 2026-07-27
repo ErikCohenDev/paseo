@@ -16,6 +16,7 @@ import { runUpdateCommand } from "./update.js";
 import { runDetachCommand } from "./detach.js";
 import { addOpenOptions, runOpenCommand } from "./open.js";
 import { withOutput } from "../../output/index.js";
+import { runRecoverLineageQuotaCommand } from "./recover-lineage-quota.js";
 import {
   addDaemonHostOption,
   addJsonAndDaemonHostOptions,
@@ -102,6 +103,12 @@ export function createAgentCommand(): Command {
         [],
       ),
   ).action(withOutput(runUpdateCommand));
+
+  agent
+    .command("recover-lineage-quota")
+    .description("Recover a corrupt lineage quota journal while the daemon is stopped")
+    .argument("<corrupt-sha256>", "Exact SHA-256 of the corrupt quota journal")
+    .action(runRecoverLineageQuotaCommand);
 
   return agent;
 }

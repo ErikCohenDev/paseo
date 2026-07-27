@@ -1,11 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 
 import { findExecutable } from "../../../../executable-resolution/executable-resolution.js";
-import type {
-  GitBranchProtection,
-  GitPushAuthorization,
-  GitPushCredential,
-} from "./git-push.js";
+import type { GitBranchProtection, GitPushAuthorization, GitPushCredential } from "./git-push.js";
 
 const COMMAND_TIMEOUT_MS = 15_000;
 const MAX_OUTPUT_BYTES = 64 * 1024;
@@ -149,8 +145,16 @@ async function runHostCommand(
 function trimSecret(contents: Buffer): Buffer {
   let start = 0;
   let end = contents.byteLength;
-  while (start < end && (contents[start] === 10 || contents[start] === 13 || contents[start] === 32)) start += 1;
-  while (end > start && (contents[end - 1] === 10 || contents[end - 1] === 13 || contents[end - 1] === 32)) end -= 1;
+  while (
+    start < end &&
+    (contents[start] === 10 || contents[start] === 13 || contents[start] === 32)
+  )
+    start += 1;
+  while (
+    end > start &&
+    (contents[end - 1] === 10 || contents[end - 1] === 13 || contents[end - 1] === 32)
+  )
+    end -= 1;
   const secret = Buffer.from(contents.subarray(start, end));
   contents.fill(0);
   if (secret.byteLength === 0 || secret.byteLength > 16_384) {
@@ -198,7 +202,8 @@ export async function createGitHubGitPushControl(): Promise<GitHubGitPushControl
       );
       try {
         if (result.timedOut) throw new Error("GitHub credential broker timed out");
-        if (result.outputExceeded) throw new Error("GitHub credential broker exceeded its output limit");
+        if (result.outputExceeded)
+          throw new Error("GitHub credential broker exceeded its output limit");
         if (result.code !== 0) throw new Error("GitHub credential broker is unavailable");
         return {
           username: Buffer.from("x-access-token"),

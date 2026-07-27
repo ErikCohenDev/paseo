@@ -6,6 +6,7 @@ import type {
   AuthorizationRiskTier,
 } from "@getpaseo/protocol/authorization";
 import type { PaseoToolCatalog } from "./tools/types.js";
+import type { VerifiedLoopbackLease } from "./containment/lease-receipt-verifier.js";
 
 export type { AgentProviderNotice };
 
@@ -442,7 +443,13 @@ export function getAgentStreamEventTurnId(event: AgentStreamEvent): string | und
   return "turnId" in event ? event.turnId : undefined;
 }
 
-export type AgentPermissionRequestKind = "tool" | "plan" | "question" | "mode" | "capability" | "other";
+export type AgentPermissionRequestKind =
+  | "tool"
+  | "plan"
+  | "question"
+  | "mode"
+  | "capability"
+  | "other";
 
 export type AgentPermissionUpdate = AgentMetadata;
 
@@ -638,6 +645,7 @@ export interface AgentSession {
   readonly id: string | null;
   readonly capabilities: AgentCapabilityFlags;
   readonly features?: AgentFeature[];
+  readonly verifiedLoopbackLease?: VerifiedLoopbackLease;
   run(prompt: AgentPromptInput, options?: AgentRunOptions): Promise<AgentRunResult>;
   startTurn(prompt: AgentPromptInput, options?: AgentRunOptions): Promise<{ turnId: string }>;
   subscribe(callback: (event: AgentStreamEvent) => void): () => void;
