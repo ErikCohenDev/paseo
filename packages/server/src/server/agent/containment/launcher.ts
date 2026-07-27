@@ -3,7 +3,7 @@ import {
   type ChildProcessWithoutNullStreams,
   type SpawnOptionsWithoutStdio,
 } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -129,7 +129,7 @@ export function buildContainedOmpLaunch(
   if ((launch.authorizationSessionId === undefined) !== (launch.agentId === undefined)) {
     throw new OmpContainmentDeniedError("incomplete loopback launch identity");
   }
-  const sessionRoot = options.sessionRoot ?? createPrivateSessionRoot();
+  const sessionRoot = realpathSync(options.sessionRoot ?? createPrivateSessionRoot());
   const loopback =
     launch.authorizationSessionId && launch.agentId
       ? {

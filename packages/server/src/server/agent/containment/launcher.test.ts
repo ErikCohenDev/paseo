@@ -98,6 +98,33 @@ describe("OMP whole-process containment", () => {
     });
   });
 
+  it("canonicalizes the private session root before deriving lease paths", () => {
+    const rawRoot = mkdtempSync(join(tmpdir(), "paseo-containment-alias-test-"));
+    roots.push(rawRoot);
+    const root = realpathSync(rawRoot);
+    const workspace = join(root, "workspace");
+    const sessionRoot = join(rawRoot, "session");
+    mkdirSync(workspace);
+    mkdirSync(sessionRoot);
+
+    const contained = buildContainedOmpLaunch(
+      {
+        argv: ["omp"],
+        cwd: workspace,
+        authorizationSessionId: "11111111-1111-4111-8111-111111111111",
+        agentId: "22222222-2222-4222-8222-222222222222",
+      },
+      { environment: fixtureEnvironment(root), platform: "darwin", sessionRoot },
+    );
+
+    const canonicalSessionRoot = realpathSync(sessionRoot);
+    expect(contained.sessionRoot).toBe(canonicalSessionRoot);
+    expect(contained.loopback?.receiptPath).toBe(
+      join(canonicalSessionRoot, "loopback-lease-receipt.json"),
+    );
+    expect(contained.args).toContain(canonicalSessionRoot);
+  });
+
   it("denies with a stable read-only result when attestation is missing", () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "paseo-containment-test-")));
     roots.push(root);
