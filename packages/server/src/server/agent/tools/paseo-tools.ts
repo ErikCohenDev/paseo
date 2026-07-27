@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { ensureValidJson } from "../../json-utils.js";
 import type { Logger } from "pino";
@@ -59,7 +60,10 @@ import {
   waitForAgentWithTimeout,
 } from "../mcp-shared.js";
 import { sendPromptToAgent, setupFinishNotification } from "../agent-prompt.js";
-import { respondToAgentPermission } from "../permission-response.js";
+import {
+  createAuthenticatedAgentDenialContext,
+  respondToAgentPermission,
+} from "../permission-response.js";
 import {
   archiveAgentCommand,
   cancelAgentRunCommand,
@@ -83,6 +87,16 @@ import {
 } from "../../worktree/commands.js";
 import { registerBrowserTools } from "../../browser-tools/tools.js";
 import type { BrowserToolsBroker } from "../../browser-tools/broker.js";
+import type { AuthorizationEngine } from "../authorization/engine.js";
+import { AuthorizationGateway } from "../authorization/gateway.js";
+import { canonicalizeHostToolInvocation } from "../authorization/host-tool-canonicalizer.js";
+import { PublicReadBroker } from "../authorization/egress/public-read.js";
+import type { PackageInstallBroker } from "../authorization/egress/package-install.js";
+import type {
+  GitPushAuthorization,
+  GitPushBroker,
+  GitPushCredential,
+} from "../authorization/egress/git-push.js";
 import type {
   PaseoToolCatalog,
   PaseoToolConfig,
@@ -140,6 +154,13 @@ export interface PaseoToolHostDependencies {
   resolveCallerContext?: (callerAgentId: string) => VoiceCallerContext | null;
   enableVoiceTools?: boolean;
   voiceOnly?: boolean;
+  authorizationEngine?: AuthorizationEngine;
+  publicReadBroker?: PublicReadBroker;
+  packageInstallBroker?: PackageInstallBroker | null;
+  gitPushBroker?: GitPushBroker | null;
+  acquireGitPushCredential?: (
+    authorization: GitPushAuthorization,
+  ) => Promise<GitPushCredential>;
   logger: Logger;
 }
 
@@ -549,7 +570,24 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
     logger,
   } = options;
   const childLogger = logger.child({ module: "agent", component: "paseo-tool-catalog" });
+  const publicReadBroker = options.publicReadBroker ?? new PublicReadBroker();
   const callerContext = callerAgentId ? (resolveCallerContext?.(callerAgentId) ?? null) : null;
+  const agentDenialContext = callerAgentId
+    ? createAuthenticatedAgentDenialContext(callerAgentId)
+    : null;
+  const authorizationGateway =
+    callerAgentId && options.authorizationEngine
+      ? new AuthorizationGateway(options.authorizationEngine)
+      : null;
+  const agentHiddenTools = new Set([
+    "capture_terminal",
+    "create_terminal",
+    "kill_terminal",
+    "list_terminals",
+    "send_terminal_keys",
+    "start_workspace_script",
+    "stop_workspace_script",
+  ]);
 
   const parseToolInput = async (tool: PaseoToolDefinition, input: unknown): Promise<unknown> => {
     const inputSchema = tool.inputSchema;
@@ -572,13 +610,90 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Tool handlers are schema-validated at registration boundaries.
     handler: (input: any, context: PaseoToolExecutionContext) => Promise<PaseoToolResult>,
   ) => {
+    const engine = options.authorizationEngine;
+    if (
+      callerAgentId &&
+      (agentHiddenTools.has(name) || name.startsWith("browser_"))
+    ) {
+      return;
+    }
+    if (authorizationGateway && engine && callerAgentId) {
+      const route = engine.resolveHostRoute(name);
+      if (!route) {
+        throw new Error(`Agent host tool ${name} has no authorization route`);
+      }
+      authorizationGateway.register(name, {
+        action: route.action,
+        canonicalize: (value: unknown) => {
+          const caller = engine.getEnvelope(callerAgentId);
+          if (!caller) {
+            throw new Error(`Authorization envelope missing for caller ${callerAgentId}`);
+          }
+          return canonicalizeHostToolInvocation({
+            canonicalizer: route.canonicalizer,
+            value,
+            caller,
+            dependencies: {
+              engine,
+              terminalManager,
+              scheduleService,
+              publicReadBroker,
+              packageInstallBroker: options.packageInstallBroker,
+              gitPushBroker: options.gitPushBroker,
+            },
+          });
+        },
+        handle: async () => {
+          throw new Error("Host tool handler was not supplied");
+        },
+      });
+    }
+    const registeredHandler: PaseoToolDefinition["handler"] = authorizationGateway
+      ? async (parsedInput, executionContext) => {
+          if (!engine || !callerAgentId) {
+            throw new Error("Agent authorization context is unavailable");
+          }
+          const caller = engine.getEnvelope(callerAgentId);
+          const execution = await authorizationGateway.execute<PaseoToolResult>({
+            toolName: name,
+            toolCallId: executionContext.toolCallId ?? randomUUID(),
+            rawInput: parsedInput,
+            context: {
+              agentId: callerAgentId,
+              sessionId: caller?.sessionId ?? "missing-session",
+              workspaceId: caller?.workspaceId ?? "missing-workspace",
+              cwd: caller?.cwd ?? process.cwd(),
+            },
+            handle: (canonicalInput) => handler(canonicalInput, executionContext),
+          });
+          if (
+            execution.decision.reasonCode === "task-grant-required" ||
+            execution.decision.reasonCode === "task-grant-expired"
+          ) {
+            const grantBounds = engine.getTaskGrantBounds(execution.request.action);
+            if (!grantBounds) {
+              throw new Error(`Task grant policy unavailable for ${execution.request.action}`);
+            }
+            await agentManager.requestCapabilityPermission({
+              agentId: callerAgentId,
+              request: execution.request,
+              decision: execution.decision,
+              grantBounds,
+            });
+          }
+          if (!execution.value) {
+            throw new Error(`Host tool authorization denied: ${execution.decision.reasonCode}`);
+          }
+          return execution.value;
+        }
+      : handler;
     tools.set(name, {
       name,
       title: config.title,
       description: config.description ?? name,
       inputSchema: config.inputSchema,
       outputSchema: config.outputSchema,
-      handler: handler as PaseoToolDefinition["handler"],
+      handler: registeredHandler,
     });
   };
   const toCatalog = (): PaseoToolCatalog => ({
@@ -790,6 +905,13 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
       throw new Error(
         type === "agent" ? `Heartbeat not found: ${id}` : `Schedule not found: ${id}`,
       );
+    }
+    if (
+      callerAgentId &&
+      type === "new-agent" &&
+      schedule.createdByAgentId !== callerAgentId
+    ) {
+      throw new Error(`Schedule ${id} does not belong to caller ${callerAgentId}`);
     }
     return schedule;
   }
@@ -1202,6 +1324,123 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
   }
 
   registerTool(
+    "network_public_read",
+    {
+      title: "Read public URL",
+      description:
+        "Fetch a bounded credential-free public HTTP(S) resource through the DNS-pinned read broker.",
+      inputSchema: {
+        method: z.enum(["GET", "HEAD"]).default("GET"),
+        url: z.string().min(1).max(8192),
+      },
+      outputSchema: {
+        method: z.enum(["GET", "HEAD"]),
+        url: z.string(),
+        statusCode: z.number().int(),
+        contentType: z.string().optional(),
+        bodyBase64: z.string(),
+      },
+    },
+    async ({ method, url }, context) => {
+      const result = await publicReadBroker.execute(
+        { method, url },
+        { signal: context.signal },
+      );
+      return {
+        content: [],
+        structuredContent: ensureValidJson({
+          method: result.method,
+          url: result.url,
+          statusCode: result.statusCode,
+          ...(result.contentType ? { contentType: result.contentType } : {}),
+          bodyBase64: Buffer.from(result.body).toString("base64"),
+        }),
+      };
+    },
+  );
+
+  registerTool(
+    "package_install",
+    {
+      title: "Install npm packages",
+      description:
+        "Run npm ci with lifecycle scripts disabled through the contained package-install broker.",
+      inputSchema: {
+        ecosystem: z.literal("npm"),
+        registry: z.string().url(),
+        workspacePath: z.string().min(1),
+        manifestDigest: z.string().regex(/^[a-f0-9]{64}$/),
+        lockfileDigest: z.string().regex(/^[a-f0-9]{64}$/),
+      },
+      outputSchema: {
+        completed: z.literal(true),
+        workspacePath: z.string(),
+        manifestDigest: z.string(),
+        lockfileDigest: z.string(),
+      },
+    },
+    async (authorization) => {
+      if (!options.packageInstallBroker) {
+        throw new Error("Contained package-install broker is unavailable");
+      }
+      const result = await options.packageInstallBroker.execute({
+        ...authorization,
+        lifecycleScripts: "disabled",
+      });
+      return {
+        content: [],
+        structuredContent: ensureValidJson({
+          completed: result.completed,
+          workspacePath: result.workspacePath,
+          manifestDigest: result.manifestDigest,
+          lockfileDigest: result.lockfileDigest,
+        }),
+      };
+    },
+  );
+
+  registerTool(
+    "git_push_branch",
+    {
+      title: "Push git branch",
+      description:
+        "Push one exact unprotected branch commit through the contained credential broker.",
+      inputSchema: {
+        repositoryPath: z.string().min(1),
+        remoteName: z.string().min(1),
+        remoteUrl: z.string().url(),
+        branch: z.string().min(1),
+        beforeCommit: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/),
+        afterCommit: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/),
+      },
+      outputSchema: {
+        completed: z.literal(true),
+        repositoryIdentity: z.string(),
+        branch: z.string(),
+        beforeCommit: z.string(),
+        afterCommit: z.string(),
+      },
+    },
+    async (authorization) => {
+      if (!options.gitPushBroker || !options.acquireGitPushCredential) {
+        throw new Error("Contained git-push broker is unavailable");
+      }
+      const credential = await options.acquireGitPushCredential(authorization);
+      const result = await options.gitPushBroker.execute(authorization, credential);
+      return {
+        content: [],
+        structuredContent: ensureValidJson({
+          completed: result.completed,
+          repositoryIdentity: result.repositoryIdentity,
+          branch: result.branch,
+          beforeCommit: result.beforeCommit,
+          afterCommit: result.afterCommit,
+        }),
+      };
+    },
+  );
+
+  registerTool(
     "create_workspace",
     {
       title: "Create workspace",
@@ -1339,6 +1578,12 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
       }
       const workspaces = (await options.workspaceRegistry.list())
         .filter((workspace) => !workspace.archivedAt)
+        .filter(
+          (workspace) =>
+            !callerAgentId ||
+            workspace.workspaceId ===
+              options.authorizationEngine?.getEnvelope(callerAgentId)?.workspaceId,
+        )
         .map(toWorkspaceAutomationSummary);
       return {
         content: [],
@@ -2035,6 +2280,14 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
         .map((record) => buildStoredAgentPayload(record, registeredProviderIds));
       const agents = [...liveAgents, ...storedAgents]
         .map(toAgentListItemPayload)
+        .filter((agent) => {
+          if (!callerAgentId) return true;
+          if (agent.id === callerAgentId) return true;
+          return (
+            options.authorizationEngine?.getEnvelope(agent.id)?.lineage.includes(callerAgentId) ===
+            true
+          );
+        })
         .filter((agent) => !requestedCwd || isSameOrDescendantPath(requestedCwd, agent.cwd))
         .filter((agent) => !statusFilter || statusFilter.has(agent.status))
         .filter((agent) => !agent.archivedAt || resolveAgentListActivityTime(agent) >= sinceMs)
@@ -2326,21 +2579,25 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
         ? (
             await Promise.all(
               terminalManager.listDirectories().map(async (directory) =>
-                (await terminalManager.getTerminals(directory)).map((terminal) => ({
-                  id: terminal.id,
-                  name: terminal.name,
-                  cwd: terminal.cwd,
-                })),
+                (await terminalManager.getTerminals(directory))
+                  .filter((terminal) => !callerAgentId || terminal.ownerAgentId === callerAgentId)
+                  .map((terminal) => ({
+                    id: terminal.id,
+                    name: terminal.name,
+                    cwd: terminal.cwd,
+                  })),
               ),
             )
           ).flat()
-        : (await terminalManager.getTerminals(resolveScopedCwd(cwd, { required: true }))).map(
-            (terminal) => ({
+        : (
+            await terminalManager.getTerminals(resolveScopedCwd(cwd, { required: true }))
+          )
+            .filter((terminal) => !callerAgentId || terminal.ownerAgentId === callerAgentId)
+            .map((terminal) => ({
               id: terminal.id,
               name: terminal.name,
               cwd: terminal.cwd,
-            }),
-          );
+            }));
 
       return {
         content: [],
@@ -2374,6 +2631,7 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
       const terminal = await terminalManager.createTerminal({
         cwd: resolvedCwd,
         workspaceId,
+        ...(callerAgentId ? { ownerAgentId: callerAgentId } : {}),
         ...(name?.trim() ? { name: name.trim() } : {}),
       });
 
@@ -2409,6 +2667,9 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
       if (!terminal) {
         throw new Error(`Terminal ${terminalId} not found`);
       }
+      if (callerAgentId && terminal.ownerAgentId !== callerAgentId) {
+        throw new Error(`Terminal ${terminalId} does not belong to caller ${callerAgentId}`);
+      }
 
       terminal.kill();
 
@@ -2442,8 +2703,12 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
         throw new Error("Terminal manager is not configured");
       }
 
-      if (!terminalManager.getTerminal(terminalId)) {
+      const terminal = terminalManager.getTerminal(terminalId);
+      if (!terminal) {
         throw new Error(`Terminal ${terminalId} not found`);
+      }
+      if (callerAgentId && terminal.ownerAgentId !== callerAgentId) {
+        throw new Error(`Terminal ${terminalId} does not belong to caller ${callerAgentId}`);
       }
 
       const capture = await terminalManager.captureTerminal(terminalId, {
@@ -2485,6 +2750,9 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
       const terminal = terminalManager.getTerminal(terminalId);
       if (!terminal) {
         throw new Error(`Terminal ${terminalId} not found`);
+      }
+      if (callerAgentId && terminal.ownerAgentId !== callerAgentId) {
+        throw new Error(`Terminal ${terminalId} does not belong to caller ${callerAgentId}`);
       }
 
       terminal.send({
@@ -2537,6 +2805,7 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
           ...(timezone !== undefined ? { timezone } : {}),
         }),
         target: resolveNewAgentScheduleTarget({ provider, cwd, isolation }),
+        createdByAgentId: callerAgentId ?? null,
         ...(name?.trim() ? { name: name.trim() } : {}),
         ...(maxRuns === undefined ? {} : { maxRuns }),
         ...(expiresAt === undefined ? {} : { expiresAt }),
@@ -2586,6 +2855,7 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
           ...(timezone !== undefined ? { timezone } : {}),
         }),
         target: { type: "agent", agentId: callerAgentId },
+        createdByAgentId: callerAgentId,
         ...(name?.trim() ? { name: name.trim() } : {}),
         ...(maxRuns === undefined ? {} : { maxRuns }),
         ...(expiresAt === undefined ? {} : { expiresAt }),
@@ -2635,7 +2905,11 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
       }
 
       const schedules = (await scheduleService.list())
-        .filter((schedule) => schedule.target.type === "new-agent")
+        .filter(
+          (schedule) =>
+            schedule.target.type === "new-agent" &&
+            (!callerAgentId || schedule.createdByAgentId === callerAgentId),
+        )
         .map((schedule) => toScheduleSummary(schedule));
       return {
         content: [],
@@ -3073,7 +3347,10 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
       },
     },
     async () => {
-      const permissions = agentManager.listAgents().flatMap((agent) => {
+      const visibleAgents = callerAgentId
+        ? [agentManager.getAgent(callerAgentId)].filter((agent) => agent != null)
+        : agentManager.listAgents();
+      const permissions = visibleAgents.flatMap((agent) => {
         const payload = toAgentPayload(agent);
         return payload.pendingPermissions.map((request) => ({
           agentId: agent.id,
@@ -3105,12 +3382,16 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
       },
     },
     async ({ agentId, requestId, response }) => {
+      if (callerAgentId && (agentId !== callerAgentId || response.behavior !== "deny")) {
+        throw new Error("Agent-origin permission responses may only deny the caller's own request");
+      }
       await respondToAgentPermission({
         agentManager,
         agentId,
         requestId,
         response,
         logger: childLogger,
+        agentDenialContext,
       });
       return {
         content: [],

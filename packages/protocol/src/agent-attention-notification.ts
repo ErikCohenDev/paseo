@@ -29,7 +29,7 @@ export interface NotificationPermissionRequest {
   id: string;
   provider: string;
   name: string;
-  kind: "tool" | "plan" | "question" | "mode" | "other";
+  kind: "tool" | "plan" | "question" | "mode" | "capability" | "other";
   title?: string;
   description?: string;
   input?: Record<string, unknown>;

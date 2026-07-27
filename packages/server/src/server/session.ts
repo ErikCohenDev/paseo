@@ -45,7 +45,10 @@ import {
   resolveCreateAgentTitles,
   resolveFirstAgentPromptTitle,
 } from "./agent/create-agent-title.js";
-import { respondToAgentPermission } from "./agent/permission-response.js";
+import {
+  respondToAgentPermission,
+  type HumanApprovalContext,
+} from "./agent/permission-response.js";
 import type { VoiceCallerContext, VoiceSpeakHandler } from "./voice-types.js";
 import type { ScriptHealthState } from "./script-health-monitor.js";
 import { spawnWorkspaceScript } from "./worktree-bootstrap.js";
@@ -404,6 +407,7 @@ export interface SessionOptions {
   clientCapabilities?: Record<string, unknown> | null;
   onMessage: (msg: SessionOutboundMessage) => void;
   onMessageToSource?: (source: object, msg: SessionOutboundMessage) => void;
+  resolveHumanApprovalContext?: (source: object | undefined) => HumanApprovalContext | null;
   onBinaryMessage?: (frame: Uint8Array) => void;
   getTransportBufferedAmount?: () => number | null;
   onLifecycleIntent?: (intent: SessionLifecycleIntent) => void;
@@ -567,6 +571,9 @@ export class Session {
   private readonly onMessageToSource:
     | ((source: object, msg: SessionOutboundMessage) => void)
     | null;
+  private readonly resolveHumanApprovalContext: (
+    source: object | undefined,
+  ) => HumanApprovalContext | null;
   private readonly onBinaryMessage: ((frame: Uint8Array) => void) | null;
   private readonly getTransportBufferedAmount: () => number | null;
   private readonly onLifecycleIntent: ((intent: SessionLifecycleIntent) => void) | null;
@@ -645,6 +652,7 @@ export class Session {
       clientCapabilities,
       onMessage,
       onMessageToSource,
+      resolveHumanApprovalContext,
       onBinaryMessage,
       getTransportBufferedAmount,
       onLifecycleIntent,
@@ -697,6 +705,7 @@ export class Session {
     this.sessionId = uuidv4();
     this.onMessage = onMessage;
     this.onMessageToSource = onMessageToSource ?? null;
+    this.resolveHumanApprovalContext = resolveHumanApprovalContext ?? (() => null);
     this.onBinaryMessage = onBinaryMessage ?? null;
     this.getTransportBufferedAmount = getTransportBufferedAmount ?? (() => 0);
     this.onLifecycleIntent = onLifecycleIntent ?? null;
@@ -1781,7 +1790,7 @@ export class Session {
       this.dispatchAgentRelationshipMessage(msg) ??
       this.dispatchAgentTimelineMessage(msg, source) ??
       this.dispatchHubExecutionMessage(msg) ??
-      this.dispatchAgentLifecycleMessage(msg) ??
+      this.dispatchAgentLifecycleMessage(msg, source) ??
       this.dispatchAgentConfigMessage(msg) ??
       this.dispatchCheckoutMessage(msg) ??
       this.dispatchWorkspaceRecoveryMessage(msg) ??
@@ -1907,7 +1916,10 @@ export class Session {
     return undefined;
   }
 
-  private dispatchAgentLifecycleMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+  private dispatchAgentLifecycleMessage(
+    msg: SessionInboundMessage,
+    source?: object,
+  ): Promise<void> | undefined {
     switch (msg.type) {
       case "fetch_agents_request":
         return this.handleFetchAgents(msg);
@@ -1942,7 +1954,7 @@ export class Session {
       case "cancel_agent_request":
         return this.handleCancelAgentRequest(msg.agentId, msg.requestId);
       case "agent_permission_response":
-        return this.handleAgentPermissionResponse(msg.agentId, msg.requestId, msg.response);
+        return this.handleAgentPermissionResponse(msg.agentId, msg.requestId, msg.response, source);
       case "clear_agent_attention":
         return this.handleClearAgentAttention(msg.agentId, msg.requestId);
       default:
@@ -3695,6 +3707,7 @@ export class Session {
     agentId: string,
     requestId: string,
     response: AgentPermissionResponse,
+    source?: object,
   ): Promise<void> {
     try {
       await respondToAgentPermission({
@@ -3703,6 +3716,7 @@ export class Session {
         requestId,
         response,
         logger: this.sessionLogger,
+        approvalContext: this.resolveHumanApprovalContext(source),
       });
     } catch (error) {
       this.sessionLogger.error(

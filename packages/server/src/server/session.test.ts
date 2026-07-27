@@ -27,6 +27,7 @@ import type { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.
 import { createPersistedProjectRecord } from "./workspace-registry.js";
 import type { SessionOptions } from "./session.js";
 import type { SessionInboundMessage, SessionOutboundMessage } from "./messages.js";
+import { createAuthenticatedHumanApprovalContext } from "./agent/permission-response.js";
 import {
   asSessionInternals as asSessionInternalsHelper,
   asAgentManager,
@@ -315,6 +316,7 @@ interface SessionForTestOptions {
   downloadTokenStore?: SessionOptions["downloadTokenStore"];
   messages?: unknown[];
   targetedMessages?: Array<{ source: object; message: SessionOutboundMessage }>;
+  resolveHumanApprovalContext?: SessionOptions["resolveHumanApprovalContext"];
   binaryMessages?: Uint8Array[];
 }
 
@@ -359,6 +361,7 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
             options.targetedMessages?.push({ source, message }),
         }
       : {}),
+    resolveHumanApprovalContext: options.resolveHumanApprovalContext,
     onBinaryMessage: createBinaryMessageHandler(options.binaryMessages),
     logger,
     downloadTokenStore: options.downloadTokenStore ?? asDownloadTokenStore(),
@@ -491,6 +494,60 @@ describe("session authorization scopes", () => {
         },
       },
     ]);
+  });
+});
+
+describe("session permission provenance", () => {
+  const permissionResponse = {
+    type: "agent_permission_response" as const,
+    agentId: "agent-1",
+    requestId: "capability-1",
+    response: { behavior: "allow" as const },
+  };
+
+  test("fails closed before forwarding allow when the source is not authenticated", async () => {
+    const messages: SessionOutboundMessage[] = [];
+    const respondToPermission = vi.fn().mockResolvedValue(undefined);
+    const session = createSessionForTest({
+      agentManager: { respondToPermission },
+      messages,
+    });
+
+    await session.handleMessage(permissionResponse, {});
+
+    expect(respondToPermission).not.toHaveBeenCalled();
+    expect(messages).toContainEqual({
+      type: "rpc_error",
+      payload: {
+        requestId: "capability-1",
+        requestType: "agent_permission_response",
+        error: "Request failed: Permission approval requires an authenticated human transport",
+        code: "handler_error",
+      },
+    });
+  });
+
+  test("forwards exact permission identity with connection-bound human provenance", async () => {
+    const source = {};
+    const approvalContext = createAuthenticatedHumanApprovalContext("conn_session_test");
+    const respondToPermission = vi.fn().mockResolvedValue(undefined);
+    const session = createSessionForTest({
+      agentManager: { respondToPermission },
+      resolveHumanApprovalContext: (candidate) =>
+        candidate === source ? approvalContext : null,
+    });
+
+    await session.handleMessage(permissionResponse, source);
+
+    expect(respondToPermission).toHaveBeenCalledWith(
+      "agent-1",
+      "capability-1",
+      { behavior: "allow" },
+      {
+        origin: "human-client",
+        approvalId: "human-transport:conn_session_test",
+      },
+    );
   });
 });
 

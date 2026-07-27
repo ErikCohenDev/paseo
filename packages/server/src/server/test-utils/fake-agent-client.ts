@@ -40,6 +40,8 @@ const TEST_FEATURE_ID = "test_feature";
 const TEST_MODES: AgentMode[] = [
   { id: "bypassPermissions", label: "Bypass", description: "No permissions" },
   { id: "default", label: "Default", description: "Ask for permissions" },
+  { id: "plan", label: "Plan", description: "Read-only planning" },
+  { id: "read-only", label: "Read only", description: "Read-only analysis" },
   { id: "full-access", label: "Full access", description: "No prompts" },
   { id: "auto", label: "Auto", description: "Ask/allow based on policy" },
   { id: "always-ask", label: "Always Ask", description: "Always prompt" },

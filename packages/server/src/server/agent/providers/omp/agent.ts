@@ -37,6 +37,10 @@ import {
   type ToolCallDetail,
 } from "../../agent-sdk-types.js";
 import type { PaseoToolCatalog } from "../../tools/types.js";
+import {
+  createContainedOmpSpawner,
+  spawnContainedOmp,
+} from "../../containment/launcher.js";
 import { importSessionFromPersistence } from "../../provider-session-import.js";
 import { runProviderTurn } from "../provider-runner.js";
 import {
@@ -134,6 +138,7 @@ export interface OmpAgentClientOptions {
   runtimeSettings?: ProviderRuntimeSettings;
   providerParams?: unknown;
   runtime?: OmpRuntime;
+  containmentEnvironment?: NodeJS.ProcessEnv;
   subagentCardScheduler?: OmpSubagentCardScheduler;
   providerIdleScheduler?: OmpProviderIdleScheduler;
   noTurnScheduler?: OmpNoTurnScheduler;
@@ -853,14 +858,18 @@ function buildExtensionUiResponse(
   return { value: answer };
 }
 
-function createRuntime(
+export function createOmpRuntime(
   logger: Logger,
   runtimeSettings: ProviderRuntimeSettings | undefined,
+  containmentEnvironment?: NodeJS.ProcessEnv,
 ): OmpRuntime {
   return new OmpCliRuntime({
     logger,
     runtimeSettings,
     command: ["omp"],
+    spawnProcess: containmentEnvironment
+      ? createContainedOmpSpawner(containmentEnvironment)
+      : spawnContainedOmp,
     commandsRpcName: "get_available_commands",
   });
 }
@@ -2234,7 +2243,9 @@ export class OmpAgentClient implements AgentClient {
     this.subagentCardScheduler = options.subagentCardScheduler;
     this.providerIdleScheduler = options.providerIdleScheduler;
     this.noTurnScheduler = options.noTurnScheduler;
-    this.runtime = options.runtime ?? createRuntime(options.logger, runtimeSettings);
+    this.runtime =
+      options.runtime ??
+      createOmpRuntime(options.logger, runtimeSettings, options.containmentEnvironment);
   }
 
   private async configureNativePaseoTools(

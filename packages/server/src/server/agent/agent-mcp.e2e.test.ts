@@ -1,8 +1,9 @@
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { describe, expect, test } from "vitest";
 import { experimental_createMCPClient } from "ai";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -10,8 +11,13 @@ import pino from "pino";
 
 import { withTimeout } from "../../utils/promise-timeout.js";
 import { hashDaemonPassword } from "../auth.js";
-import { createPaseoDaemon, type PaseoDaemonConfig } from "../bootstrap.js";
+import {
+  createPaseoDaemon,
+  type PaseoDaemon,
+  type PaseoDaemonConfig,
+} from "../bootstrap.js";
 import { createTestAgentClients } from "../test-utils/fake-agent-client.js";
+import type { PermissionPolicyLoadResult } from "./authorization/policy-loader.js";
 import type {
   AgentClient,
   AgentPersistenceHandle,
@@ -146,26 +152,119 @@ function createMcpRecordingAgentClients(recorder: LaunchRecorder) {
   };
 }
 
-async function assertAgentNotRunning(options: {
+const MCP_TEST_HOST_ROUTES = new Proxy(
+  {
+    create_agent: { action: "agent.create.child", canonicalizer: "agent-create-v1" },
+    get_agent_status: { action: "agent.inspect", canonicalizer: "agent-id-v1" },
+    kill_agent: { action: "agent.cancel.owned", canonicalizer: "agent-id-v1" },
+    list_agents: { action: "agent.inspect", canonicalizer: "agent-list-v1" },
+  },
+  {
+    get(target, property, receiver) {
+      if (typeof property === "string" && !(property in target)) {
+        return { action: "agent.inspect", canonicalizer: "empty-v1" };
+      }
+      return Reflect.get(target, property, receiver);
+    },
+  },
+);
+
+const MCP_TEST_AUTHORIZATION_POLICY = {
+  status: "ready",
+  digest: "a".repeat(64),
+  policy: {
+    profiles: {
+      "review-readonly": {
+        allowed_actions: ["agent.cancel.owned", "agent.create.child", "agent.inspect"],
+        automatic_actions: ["agent.cancel.owned", "agent.create.child", "agent.inspect"],
+      },
+      "developer-default": {
+        allowed_actions: ["agent.cancel.owned", "agent.create.child", "agent.inspect"],
+        automatic_actions: ["agent.cancel.owned", "agent.create.child", "agent.inspect"],
+      },
+    },
+    provider_admission: {
+      claude: {
+        profiles: ["review-readonly"],
+        protocol: "claude-v1",
+        readonly_mode: "plan",
+      },
+      codex: {
+        profiles: ["review-readonly"],
+        protocol: "codex-v1",
+        readonly_mode: "read-only",
+      },
+    },
+    canonical_actions: ["agent.cancel.owned", "agent.create.child", "agent.inspect"],
+    host_routes: MCP_TEST_HOST_ROUTES,
+    risk_rules: {
+      "agent.cancel.owned": { tier: "R1", treatment: "AUTOMATIC" },
+      "agent.create.child": { tier: "R1", treatment: "AUTOMATIC" },
+      "agent.inspect": { tier: "R0", treatment: "AUTOMATIC" },
+    },
+    grant_maxima: {
+      default_r2: { ttl_seconds: 1800, uses: 20 },
+      git_push_branch: { ttl_seconds: 600, uses: 3 },
+    },
+    sandbox: { writable_provider: "omp" },
+  },
+} as unknown as PermissionPolicyLoadResult;
+
+async function createBoundMcpClient(options: {
+  daemon: PaseoDaemon;
+  url: string;
+  cwd: string;
+}): Promise<{ client: McpClient; callerAgentId: string }> {
+  const caller = await options.daemon.agentManager.createAgent(
+    {
+      provider: "claude",
+      model: "claude-test-model",
+      modeId: "plan",
+      cwd: options.cwd,
+    },
+    undefined,
+    { workspaceId: "workspace-1" },
+  );
+  const capabilityToken = options.daemon.agentManager.getMcpAuthToken(caller.id);
+  if (!capabilityToken) {
+    throw new Error("Bound MCP caller did not receive a capability token");
+  }
+  return {
+    client: await createMcpClient(
+      `${options.url}?callerAgentId=${encodeURIComponent(caller.id)}`,
+      capabilityToken,
+    ),
+    callerAgentId: caller.id,
+  };
+}
+
+async function waitForAgentNotRunning(options: {
   client: McpClient;
   agentId: string;
 }): Promise<void> {
-  const statusResult = await options.client.callTool({
-    name: "get_agent_status",
-    args: { agentId: options.agentId },
-  });
-  const payload = getStructuredContent(statusResult);
-  if (!payload) {
-    throw new Error("get_agent_status returned no structured payload");
-  }
-  const status = payload.status;
-  if (status === "running" || status === "initializing") {
-    throw new Error(`Agent still running after blocking create_agent (status=${status})`);
+  const deadline = Date.now() + 5_000;
+  while (true) {
+    const statusResult = await options.client.callTool({
+      name: "get_agent_status",
+      args: { agentId: options.agentId },
+    });
+    const payload = getStructuredContent(statusResult);
+    if (!payload) {
+      throw new Error("get_agent_status returned no structured payload");
+    }
+    const status = payload.status;
+    if (status !== "running" && status !== "initializing") {
+      return;
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`Agent still running after timeout (status=${status})`);
+    }
+    await delay(25);
   }
 }
 
 describe("agent MCP end-to-end (offline)", () => {
-  test("create_agent runs initial prompt and affects filesystem", async () => {
+  test("create_agent runs the initial prompt for an authenticated child", async () => {
     const paseoHome = await mkdtemp(path.join(os.tmpdir(), "paseo-home-"));
     const staticDir = await mkdtemp(path.join(os.tmpdir(), "paseo-static-"));
     const agentCwd = await mkdtemp(path.join(os.tmpdir(), "paseo-agent-cwd-"));
@@ -183,46 +282,43 @@ describe("agent MCP end-to-end (offline)", () => {
       agentStoragePath: path.join(paseoHome, "agents"),
     };
 
-    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }));
+    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }), { authorizationPolicy: MCP_TEST_AUTHORIZATION_POLICY });
     await daemon.start();
 
-    const client = await createMcpClient(`http://127.0.0.1:${port}/mcp/agents`);
+    const { client } = await createBoundMcpClient({
+      daemon,
+      url: `http://127.0.0.1:${port}/mcp/agents`,
+      cwd: agentCwd,
+    });
 
     let agentId: string | null = null;
     try {
-      const filePath = path.join(agentCwd, "mcp-smoke.txt");
-      await writeFile(filePath, "ok", "utf8");
-
-      const initialPrompt = [
-        "You must call the Bash command tool with the exact command `rm -f mcp-smoke.txt`.",
-        "Run it and reply with done and stop.",
-        "Do not respond before the command finishes.",
-      ].join("\n");
+      const initialPrompt = "Respond with exactly: MCP_CHILD_OK";
 
       const result = await client.callTool({
         name: "create_agent",
         args: {
-          cwd: agentCwd,
           title: "MCP e2e smoke",
           provider: "claude/claude-test-model",
-          mode: "bypassPermissions",
+          settings: { modeId: "plan" },
           initialPrompt,
-          background: false,
         },
       });
+      expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
 
       const payload = getStructuredContent(result);
       agentId = typeof payload?.agentId === "string" ? payload.agentId : null;
       expect(agentId).toBeTruthy();
+      expect(payload?.status).toBe("running");
 
-      await assertAgentNotRunning({ client, agentId: agentId! });
+      await waitForAgentNotRunning({ client, agentId: agentId! });
 
-      if (existsSync(filePath)) {
-        const contents = await readFile(filePath, "utf8");
-        throw new Error(
-          `Expected mcp-smoke.txt to be removed, but it still exists with contents: ${contents}`,
-        );
-      }
+      const statusResult = await client.callTool({
+        name: "get_agent_status",
+        args: { agentId },
+      });
+      const statusPayload = getStructuredContent(statusResult);
+      expect(statusPayload?.status).toBe("idle");
     } finally {
       if (agentId) {
         await client.callTool({ name: "kill_agent", args: { agentId } });
@@ -254,14 +350,26 @@ describe("agent MCP end-to-end (offline)", () => {
       auth: { password: hashDaemonPassword("daemon-secret") },
     };
 
-    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }));
+    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }), {
+      authorizationPolicy: MCP_TEST_AUTHORIZATION_POLICY,
+    });
     await daemon.start();
 
     const mcpUrl = `http://127.0.0.1:${port}/mcp/agents`;
-    const capabilityToken = daemon.agentManager.getMcpAuthToken();
+    const snapshot = await daemon.agentManager.createAgent(
+      {
+        provider: "claude",
+        model: "claude-test-model",
+        cwd: agentCwd,
+      },
+      undefined,
+      { workspaceId: undefined },
+    );
+    const agentId = snapshot.id;
+    const capabilityToken = daemon.agentManager.getMcpAuthToken(agentId);
     expect(typeof capabilityToken).toBe("string");
+    const boundMcpUrl = `${mcpUrl}?callerAgentId=${agentId}`;
 
-    let agentId: string | null = null;
     let client: McpClient | null = null;
     try {
       // Remote auth is not weakened: a request without credentials is rejected
@@ -278,25 +386,30 @@ describe("agent MCP end-to-end (offline)", () => {
       // through the password-gated /mcp/agents route. (The exact bearer header
       // injected into a child agent's config is covered by the
       // runtime-mcp-config unit test.)
-      client = await createMcpClient(mcpUrl, capabilityToken!);
+      client = await createMcpClient(boundMcpUrl, capabilityToken!);
       const result = await client.callTool({
-        name: "create_agent",
-        args: {
-          cwd: agentCwd,
-          title: "Password MCP",
-          provider: "claude/claude-test-model",
-          mode: "bypassPermissions",
-          initialPrompt: "reply with done and stop",
-          background: true,
-        },
+        name: "list_agents",
+        args: {},
       });
       const payload = getStructuredContent(result);
-      agentId = typeof payload?.agentId === "string" ? payload.agentId : null;
-      expect(agentId).toBeTruthy();
+      expect(payload?.agents).toEqual([
+        expect.objectContaining({ id: agentId }),
+      ]);
+
+      const approvalAttempt = await client.callTool({
+        name: "respond_to_permission",
+        args: {
+          agentId,
+          requestId: "agent-controlled-request",
+          response: { behavior: "allow" },
+        },
+      });
+      expect(approvalAttempt.isError).toBe(true);
+      expect(JSON.stringify(approvalAttempt.content)).toContain(
+        "Agent-origin permission responses may only deny the caller's own request",
+      );
     } finally {
-      if (agentId) {
-        await client?.callTool({ name: "kill_agent", args: { agentId } });
-      }
+      await daemon.agentManager.closeAgent(agentId);
       await client?.close();
       await daemon.stop();
       await rm(paseoHome, { recursive: true, force: true });
@@ -324,10 +437,14 @@ describe("agent MCP end-to-end (offline)", () => {
       agentStoragePath: path.join(paseoHome, "agents"),
     };
 
-    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }));
+    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }), { authorizationPolicy: MCP_TEST_AUTHORIZATION_POLICY });
     await daemon.start();
 
-    const client = await createMcpClient(`http://127.0.0.1:${port}/mcp/agents`);
+    const { client } = await createBoundMcpClient({
+      daemon,
+      url: `http://127.0.0.1:${port}/mcp/agents`,
+      cwd: agentCwd,
+    });
 
     const disabledPaseoHome = await mkdtemp(path.join(os.tmpdir(), "paseo-home-disabled-"));
     const disabledStaticDir = await mkdtemp(path.join(os.tmpdir(), "paseo-static-disabled-"));
@@ -346,10 +463,14 @@ describe("agent MCP end-to-end (offline)", () => {
       agentClients: createMcpRecordingAgentClients(disabledRecorder),
       agentStoragePath: path.join(disabledPaseoHome, "agents"),
     };
-    const disabledDaemon = await createPaseoDaemon(disabledDaemonConfig, pino({ level: "silent" }));
+    const disabledDaemon = await createPaseoDaemon(disabledDaemonConfig, pino({ level: "silent" }), { authorizationPolicy: MCP_TEST_AUTHORIZATION_POLICY });
     await disabledDaemon.start();
 
-    const disabledClient = await createMcpClient(`http://127.0.0.1:${disabledPort}/mcp/agents`);
+    const { client: disabledClient } = await createBoundMcpClient({
+      daemon: disabledDaemon,
+      url: `http://127.0.0.1:${disabledPort}/mcp/agents`,
+      cwd: disabledAgentCwd,
+    });
 
     let agentId: string | null = null;
     let disabledAgentId: string | null = null;
@@ -357,12 +478,10 @@ describe("agent MCP end-to-end (offline)", () => {
       const result = await client.callTool({
         name: "create_agent",
         args: {
-          cwd: agentCwd,
           title: "Injected MCP",
           provider: "claude/claude-test-model",
-          mode: "bypassPermissions",
+          settings: { modeId: "plan" },
           initialPrompt: "reply with done and stop",
-          background: true,
         },
       });
       const payload = getStructuredContent(result);
@@ -381,12 +500,10 @@ describe("agent MCP end-to-end (offline)", () => {
       const disabledResult = await disabledClient.callTool({
         name: "create_agent",
         args: {
-          cwd: disabledAgentCwd,
           title: "No injected MCP",
           provider: "claude/claude-test-model",
-          mode: "bypassPermissions",
+          settings: { modeId: "plan" },
           initialPrompt: "reply with done and stop",
-          background: true,
         },
       });
       const disabledPayload = getStructuredContent(disabledResult);
@@ -436,22 +553,24 @@ describe("agent MCP end-to-end (offline)", () => {
       agentStoragePath: path.join(paseoHome, "agents"),
     };
 
-    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }));
+    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }), { authorizationPolicy: MCP_TEST_AUTHORIZATION_POLICY });
     await daemon.start();
 
-    const client = await createMcpClient(`http://127.0.0.1:${port}/mcp/agents`);
+    const { client } = await createBoundMcpClient({
+      daemon,
+      url: `http://127.0.0.1:${port}/mcp/agents`,
+      cwd: agentCwd,
+    });
 
     let agentId: string | null = null;
     try {
       const result = await client.callTool({
         name: "create_agent",
         args: {
-          cwd: agentCwd,
           title: "Wildcard MCP",
           provider: "claude/claude-test-model",
-          mode: "bypassPermissions",
+          settings: { modeId: "plan" },
           initialPrompt: "reply with done and stop",
-          background: true,
         },
       });
       const payload = getStructuredContent(result);
@@ -496,22 +615,24 @@ describe("agent MCP end-to-end (offline)", () => {
       agentStoragePath: path.join(paseoHome, "agents"),
     };
 
-    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }));
+    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }), { authorizationPolicy: MCP_TEST_AUTHORIZATION_POLICY });
     await daemon.start();
 
-    const client = await createMcpClient(`http://127.0.0.1:${port}/mcp/agents`);
+    const { client } = await createBoundMcpClient({
+      daemon,
+      url: `http://127.0.0.1:${port}/mcp/agents`,
+      cwd: agentCwd,
+    });
 
     let agentId: string | null = null;
     try {
       const result = await client.callTool({
         name: "create_agent",
         args: {
-          cwd: agentCwd,
           title: "MCP background create",
           provider: "codex/gpt-5.4-mini",
-          mode: "full-access",
+          settings: { modeId: "read-only" },
           initialPrompt: "Run exactly: sleep 30",
-          background: true,
         },
       });
 
@@ -641,7 +762,7 @@ describe("agent MCP end-to-end (offline)", () => {
               isDefault: true,
             },
           ],
-          modes: [{ id: "full-access", label: "Full access", description: "No prompts" }],
+          modes: [{ id: "read-only", label: "Read only", description: "Read-only analysis" }],
         };
       }
 
@@ -677,22 +798,24 @@ describe("agent MCP end-to-end (offline)", () => {
       agentStoragePath: path.join(paseoHome, "agents"),
     };
 
-    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }));
+    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }), { authorizationPolicy: MCP_TEST_AUTHORIZATION_POLICY });
     await daemon.start();
 
-    const client = await createMcpClient(`http://127.0.0.1:${port}/mcp/agents`);
+    const { client } = await createBoundMcpClient({
+      daemon,
+      url: `http://127.0.0.1:${port}/mcp/agents`,
+      cwd: agentCwd,
+    });
 
     let agentId: string | null = null;
     try {
       const result = await client.callTool({
         name: "create_agent",
         args: {
-          cwd: agentCwd,
           title: "MCP start failure",
           provider: "codex/gpt-5.4-mini",
-          mode: "full-access",
+          settings: { modeId: "read-only" },
           initialPrompt: "Run exactly: sleep 30",
-          background: true,
         },
       });
 
@@ -700,7 +823,7 @@ describe("agent MCP end-to-end (offline)", () => {
       agentId = typeof payload?.agentId === "string" ? payload.agentId : null;
       expect(agentId).toBeTruthy();
 
-      await assertAgentNotRunning({ client, agentId: agentId! });
+      await waitForAgentNotRunning({ client, agentId: agentId! });
       const statusResult = await client.callTool({
         name: "get_agent_status",
         args: { agentId },
@@ -741,10 +864,14 @@ describe("agent MCP end-to-end (offline)", () => {
       agentStoragePath: path.join(paseoHome, "agents"),
     };
 
-    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }));
+    const daemon = await createPaseoDaemon(daemonConfig, pino({ level: "silent" }), { authorizationPolicy: MCP_TEST_AUTHORIZATION_POLICY });
     await daemon.start();
 
-    const client = await createMcpClient(`http://127.0.0.1:${port}/mcp/agents`);
+    const { client } = await createBoundMcpClient({
+      daemon,
+      url: `http://127.0.0.1:${port}/mcp/agents`,
+      cwd: repoRoot,
+    });
 
     let agentId: string | null = null;
     try {
@@ -783,14 +910,23 @@ describe("agent MCP end-to-end (offline)", () => {
         promise: client.callTool({
           name: "create_agent",
           args: {
-            cwd: repoRoot,
             title: "MCP worktree setup terminals",
             provider: "claude/claude-test-model",
-            mode: "bypassPermissions",
+            settings: { modeId: "plan" },
             initialPrompt: "say done and stop",
-            worktreeName: "mcp-worktree-setup-test",
-            baseBranch: "main",
-            background: true,
+            relationship: { kind: "subagent" },
+            workspace: {
+              kind: "create",
+              source: {
+                kind: "worktree",
+                cwd: repoRoot,
+                target: {
+                  kind: "branch-off",
+                  worktreeSlug: "mcp-worktree-setup-test",
+                  baseBranch: "main",
+                },
+              },
+            },
           },
         }),
         timeoutMs: 2500,

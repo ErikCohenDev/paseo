@@ -316,6 +316,7 @@ export class ScheduleService {
       prompt: fields.prompt,
       cadence: input.cadence,
       target: fields.target,
+      createdByAgentId: input.createdByAgentId ?? null,
       status: "active",
       createdAt: now.toISOString(),
       updatedAt: now.toISOString(),
@@ -338,32 +339,36 @@ export class ScheduleService {
     if (name === null) {
       return this.createScheduleRecord(input, { name, prompt, target: input.target });
     }
-
     const inputTarget = input.target;
-    return this.store.upsertByNameAndTarget(name, inputTarget, {
-      create: async () => {
-        return this.buildScheduleRecord(input, { name, prompt, target: inputTarget });
+    return this.store.upsertByNameAndTarget(
+      name,
+      inputTarget,
+      input.createdByAgentId ?? null,
+      {
+        create: async () => {
+          return this.buildScheduleRecord(input, { name, prompt, target: inputTarget });
+        },
+        update: async (current) => {
+          const now = this.now();
+          const cadence = mergeScheduleCadenceTimezone(current.cadence, input.cadence);
+          const runOnCreate = input.runOnCreate ?? cadence.type === "every";
+          const nextRunAt = runOnCreate ? now : computeNextRunAt(cadence, now);
+          return {
+            ...current,
+            name,
+            prompt,
+            cadence,
+            target: inputTarget,
+            status: "active",
+            pausedAt: null,
+            nextRunAt: nextRunAt.toISOString(),
+            expiresAt: input.expiresAt ?? null,
+            maxRuns: normalizeMaxRuns(input.maxRuns),
+            updatedAt: now.toISOString(),
+          };
+        },
       },
-      update: async (current) => {
-        const now = this.now();
-        const cadence = mergeScheduleCadenceTimezone(current.cadence, input.cadence);
-        const runOnCreate = input.runOnCreate ?? cadence.type === "every";
-        const nextRunAt = runOnCreate ? now : computeNextRunAt(cadence, now);
-        return {
-          ...current,
-          name,
-          prompt,
-          cadence,
-          target: inputTarget,
-          status: "active",
-          pausedAt: null,
-          nextRunAt: nextRunAt.toISOString(),
-          expiresAt: input.expiresAt ?? null,
-          maxRuns: normalizeMaxRuns(input.maxRuns),
-          updatedAt: now.toISOString(),
-        };
-      },
-    });
+    );
   }
 
   async list(): Promise<StoredSchedule[]> {

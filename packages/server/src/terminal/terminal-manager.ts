@@ -55,6 +55,7 @@ export interface TerminalManager {
     id?: string;
     cwd: string;
     workspaceId: string;
+    ownerAgentId?: string;
     name?: string;
     title?: string;
     env?: Record<string, string>;
@@ -312,6 +313,7 @@ export function createTerminalManager(
       id?: string;
       cwd: string;
       workspaceId: string;
+      ownerAgentId?: string;
       name?: string;
       title?: string;
       env?: Record<string, string>;
@@ -348,6 +350,7 @@ export function createTerminalManager(
             id: terminalId,
             cwd: options.cwd,
             workspaceId: options.workspaceId,
+            ...(options.ownerAgentId ? { ownerAgentId: options.ownerAgentId } : {}),
             name: options.name ?? defaultName,
             ...(options.title ? { title: options.title } : {}),
             ...(options.command ? { command: options.command } : {}),

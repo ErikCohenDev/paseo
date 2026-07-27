@@ -64,11 +64,16 @@ function targetIdentity(target: ScheduleTarget): unknown {
   };
 }
 
-function nameTargetIdentityKey(name: string, target: ScheduleTarget): string {
+function nameTargetIdentityKey(
+  name: string,
+  target: ScheduleTarget,
+  createdByAgentId: string | null,
+): string {
   return JSON.stringify(
     canonicalize({
       name: normalizeScheduleName(name),
       target: targetIdentity(target),
+      createdByAgentId,
     }),
   );
 }
@@ -77,13 +82,16 @@ function matchesNameAndTarget(
   schedule: StoredSchedule,
   name: string,
   target: ScheduleTarget,
+  createdByAgentId: string | null,
 ): boolean {
   const scheduleName = normalizeOptionalScheduleName(schedule.name);
   return (
     schedule.status !== "completed" &&
     scheduleName !== null &&
     scheduleName === normalizeScheduleName(name) &&
-    nameTargetIdentityKey(scheduleName, schedule.target) === nameTargetIdentityKey(name, target)
+    (schedule.createdByAgentId ?? null) === createdByAgentId &&
+    nameTargetIdentityKey(scheduleName, schedule.target, schedule.createdByAgentId ?? null) ===
+      nameTargetIdentityKey(name, target, createdByAgentId)
   );
 }
 
@@ -156,27 +164,34 @@ export class ScheduleStore {
   async upsertByNameAndTarget(
     name: string,
     target: ScheduleTarget,
+    createdByAgentId: string | null,
     options: ScheduleNameTargetUpsert,
   ): Promise<StoredSchedule> {
-    const identity = nameTargetIdentityKey(name, target);
+    const identity = nameTargetIdentityKey(name, target, createdByAgentId);
     return this.serializeIdentityMutation(identity, async () => {
       while (true) {
         const existing = (await this.list()).find((schedule) =>
-          matchesNameAndTarget(schedule, name, target),
+          matchesNameAndTarget(schedule, name, target, createdByAgentId),
         );
         if (!existing) {
           const created = StoredScheduleSchema.parse({
             ...(await options.create()),
             id: generateScheduleId(),
           });
-          if (!matchesNameAndTarget(created, name, target)) {
+          if (!matchesNameAndTarget(created, name, target, createdByAgentId)) {
             throw new Error("Created schedule does not match requested identity");
           }
           await this.write(created);
           return created;
         }
 
-        const updated = await this.updateMatchedSchedule(existing.id, name, target, options.update);
+        const updated = await this.updateMatchedSchedule(
+          existing.id,
+          name,
+          target,
+          createdByAgentId,
+          options.update,
+        );
         if (updated) {
           return updated;
         }
@@ -231,11 +246,12 @@ export class ScheduleStore {
     id: string,
     name: string,
     target: ScheduleTarget,
+    createdByAgentId: string | null,
     updater: ScheduleUpdater,
   ): Promise<StoredSchedule | null> {
     return this.serializeScheduleMutation(id, async () => {
       const current = await this.get(id);
-      if (!current || !matchesNameAndTarget(current, name, target)) {
+      if (!current || !matchesNameAndTarget(current, name, target, createdByAgentId)) {
         return null;
       }
       const next = await updater(current);
@@ -243,7 +259,7 @@ export class ScheduleStore {
         throw new Error(`Schedule update cannot change id: ${id}`);
       }
       const updated = StoredScheduleSchema.parse(next);
-      if (!matchesNameAndTarget(updated, name, target)) {
+      if (!matchesNameAndTarget(updated, name, target, createdByAgentId)) {
         throw new Error("Updated schedule does not match requested identity");
       }
       await this.write(updated);

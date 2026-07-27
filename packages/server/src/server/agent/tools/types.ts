@@ -2,6 +2,7 @@ import type { z } from "zod";
 
 export interface PaseoToolExecutionContext {
   signal?: AbortSignal;
+  toolCallId?: string;
   sendUpdate?: (update: PaseoToolResult) => void;
 }
 

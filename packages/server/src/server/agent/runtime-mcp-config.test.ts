@@ -1,7 +1,11 @@
 import { describe, expect, test } from "vitest";
 
 import type { AgentSessionConfig } from "./agent-sdk-types.js";
-import { withRuntimePaseoMcpServer } from "./runtime-mcp-config.js";
+import {
+  deriveAgentMcpAuthToken,
+  verifyAgentMcpAuthToken,
+  withRuntimePaseoMcpServer,
+} from "./runtime-mcp-config.js";
 
 const BASE_CONFIG: AgentSessionConfig = {
   provider: "claude",
@@ -20,8 +24,29 @@ describe("withRuntimePaseoMcpServer", () => {
     expect(result.mcpServers?.paseo).toEqual({
       type: "http",
       url: "http://127.0.0.1:6767/mcp/agents?callerAgentId=agent-1",
-      headers: { Authorization: "Bearer cap-token" },
+      headers: {
+        Authorization: `Bearer ${deriveAgentMcpAuthToken("cap-token", "agent-1")}`,
+      },
     });
+  });
+
+  test("binds the bearer token to the caller agent identity", () => {
+    const token = deriveAgentMcpAuthToken("cap-token", "agent-1");
+
+    expect(
+      verifyAgentMcpAuthToken({
+        masterToken: "cap-token",
+        agentId: "agent-1",
+        authorizationHeader: `Bearer ${token}`,
+      }),
+    ).toBe(true);
+    expect(
+      verifyAgentMcpAuthToken({
+        masterToken: "cap-token",
+        agentId: "agent-2",
+        authorizationHeader: `Bearer ${token}`,
+      }),
+    ).toBe(false);
   });
 
   test("omits the header when no token is available", () => {

@@ -97,6 +97,10 @@ import {
   physicalSocketHasCapacity,
   sendBoundedPhysicalFrame,
 } from "./websocket/physical-socket.js";
+import {
+  createAuthenticatedHumanApprovalContext,
+  type HumanApprovalContext,
+} from "./agent/permission-response.js";
 
 const WS_CLOSE_DAEMON_AUTH_FAILED = 4401;
 
@@ -419,6 +423,7 @@ interface SocketSessionOptions {
   appVersion: string | null;
   clientCapabilities: Record<string, unknown> | null;
   scopes: readonly string[];
+  resolveHumanApprovalContext?: (source: object | undefined) => HumanApprovalContext | null;
   connectionLogger: pino.Logger;
   onMessage: (message: SessionOutboundMessage) => void;
   onMessageToSource?: (source: object, message: SessionOutboundMessage) => void;
@@ -490,6 +495,7 @@ export class VoiceAssistantWebSocketServer {
   private readonly pendingConnections: Map<WebSocketLike, PendingConnection> = new Map();
   private readonly sessions: Map<WebSocketLike, SessionConnection> = new Map();
   private readonly socketIdentities: Map<WebSocketLike, WebSocketConnectionIdentity> = new Map();
+  private readonly humanApprovalContexts = new WeakMap<WebSocketLike, HumanApprovalContext>();
   private readonly externalSessionsByKey: Map<string, TrustedSessionConnection> = new Map();
   private readonly serverId: string;
   private readonly daemonVersion: string;
@@ -846,7 +852,7 @@ export class VoiceAssistantWebSocketServer {
       }
     }
 
-    await this.attachSocket(ws, request);
+    await this.attachSocket(ws, request, undefined, Boolean(password));
   }
 
   public broadcast(message: WSOutboundMessage): void {
@@ -1140,6 +1146,7 @@ export class VoiceAssistantWebSocketServer {
     ws: WebSocketLike,
     request?: unknown,
     metadata?: ExternalSocketMetadata,
+    authenticatedHuman = false,
   ): Promise<void> {
     if (!this.acceptingConnections) {
       try {
@@ -1153,6 +1160,12 @@ export class VoiceAssistantWebSocketServer {
     const requestMetadata = extractSocketRequestMetadata(request);
     const identity = createWebSocketConnectionIdentity(requestMetadata, metadata);
     this.socketIdentities.set(ws, identity);
+    if (authenticatedHuman) {
+      this.humanApprovalContexts.set(
+        ws,
+        createAuthenticatedHumanApprovalContext(identity.connectionId),
+      );
+    }
     const connectionLogger = this.logger.child(toConnectionLogFields(identity));
 
     const pending: PendingConnection = {
@@ -1207,6 +1220,8 @@ export class VoiceAssistantWebSocketServer {
       appVersion,
       clientCapabilities,
       scopes: ["*"],
+      resolveHumanApprovalContext: (source) =>
+        source ? (this.humanApprovalContexts.get(source as WebSocketLike) ?? null) : null,
       connectionLogger,
       onMessage: (msg) => {
         if (!connection) {
@@ -1268,6 +1283,7 @@ export class VoiceAssistantWebSocketServer {
       appVersion: options.appVersion,
       clientCapabilities: options.clientCapabilities,
       scopes: options.scopes,
+      resolveHumanApprovalContext: options.resolveHumanApprovalContext,
       onMessage: options.onMessage,
       onMessageToSource: options.onMessageToSource,
       onBinaryMessage: options.onBinaryMessage,

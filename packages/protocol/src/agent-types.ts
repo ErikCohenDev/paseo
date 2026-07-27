@@ -1,4 +1,8 @@
 import type { AgentAttachment } from "./messages.js";
+import type {
+  AuthorizationResource,
+  AuthorizationRiskTier,
+} from "./authorization.js";
 
 export type AgentProvider = string;
 
@@ -403,7 +407,7 @@ export function getAgentStreamEventTurnId(event: AgentStreamEvent): string | und
   return "turnId" in event ? event.turnId : undefined;
 }
 
-export type AgentPermissionRequestKind = "tool" | "plan" | "question" | "mode" | "other";
+export type AgentPermissionRequestKind = "tool" | "plan" | "question" | "mode" | "capability" | "other";
 
 export type AgentPermissionUpdate = AgentMetadata;
 
@@ -415,6 +419,18 @@ export interface AgentPermissionAction {
   intent?: "implement" | "implement_resume" | "dismiss";
 }
 
+export interface CapabilityPermissionFacts {
+  action: string;
+  toolName: string;
+  parametersDigest: string;
+  resource: AuthorizationResource;
+  riskTier: AuthorizationRiskTier;
+  reasonCode: string;
+  policyDigest: string;
+  ttlSeconds: number;
+  uses: number;
+}
+
 export interface AgentPermissionRequest {
   id: string;
   provider: AgentProvider;
@@ -423,6 +439,7 @@ export interface AgentPermissionRequest {
   title?: string;
   description?: string;
   input?: AgentMetadata;
+  capability?: CapabilityPermissionFacts;
   detail?: ToolCallDetail;
   suggestions?: AgentPermissionUpdate[];
   actions?: AgentPermissionAction[];

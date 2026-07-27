@@ -83,11 +83,12 @@ export interface BuildProviderRegistryOptions {
   managedProcesses?: ManagedProcessRegistry;
   isDev?: boolean;
   ompRuntime?: OmpRuntime;
+  ompContainmentEnvironment?: NodeJS.ProcessEnv;
 }
 
 interface ProviderClientFactoryOptions extends Pick<
   BuildProviderRegistryOptions,
-  "workspaceGitService" | "managedProcesses" | "ompRuntime"
+  "workspaceGitService" | "managedProcesses" | "ompRuntime" | "ompContainmentEnvironment"
 > {
   providerParams?: unknown;
   customProvider?: {
@@ -153,6 +154,7 @@ const PROVIDER_CLIENT_FACTORIES: Record<string, ProviderClientFactory> = {
       runtimeSettings,
       providerParams: options?.providerParams,
       runtime: options?.ompRuntime,
+      containmentEnvironment: options?.ompContainmentEnvironment,
     }),
   mock: (logger) => new MockLoadTestAgentClient(logger),
   "mock-slow": () => new MockSlowProviderClient(),
@@ -585,7 +587,7 @@ function buildResolvedBuiltinProviders(
   runtimeSettings: AgentProviderRuntimeSettingsMap | undefined,
   options: Pick<
     BuildProviderRegistryOptions,
-    "workspaceGitService" | "managedProcesses" | "ompRuntime"
+    "workspaceGitService" | "managedProcesses" | "ompRuntime" | "ompContainmentEnvironment"
   >,
   isDev: boolean,
 ): Map<string, ResolvedProvider> {
@@ -617,6 +619,7 @@ function buildResolvedBuiltinProviders(
           workspaceGitService: options.workspaceGitService,
           managedProcesses: options.managedProcesses,
           ompRuntime: options.ompRuntime,
+          ompContainmentEnvironment: options.ompContainmentEnvironment,
           providerParams: override?.params,
         }),
     });
@@ -741,6 +744,7 @@ export function buildProviderRegistry(
       workspaceGitService: options?.workspaceGitService,
       managedProcesses: options?.managedProcesses,
       ompRuntime: options?.ompRuntime,
+      ompContainmentEnvironment: options?.ompContainmentEnvironment,
     },
     options?.isDev === true,
   );

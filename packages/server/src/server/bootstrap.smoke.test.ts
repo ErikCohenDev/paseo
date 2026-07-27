@@ -8,6 +8,7 @@ import { WebSocket } from "ws";
 
 import { createPaseoDaemon, parseListenString, type PaseoDaemonConfig } from "./bootstrap.js";
 import { AgentManagerShuttingDownError } from "./agent/agent-manager.js";
+import { parsePermissionPolicy } from "./agent/authorization/policy-loader.js";
 import { hashDaemonPassword } from "./auth.js";
 import { generateLocalPairingOffer } from "./pairing-offer.js";
 import { createTestPaseoDaemon } from "./test-utils/paseo-daemon.js";
@@ -31,6 +32,78 @@ interface BlockedDaemonShutdown {
 type WebSocketProbeResult =
   | { status: "connected" }
   | { status: "rejected"; statusCode: number | null };
+
+const SHUTDOWN_AUTHORIZATION_POLICY = parsePermissionPolicy({
+  version: "paseo-permission-policy-v1",
+  profiles: {
+    "review-readonly": {
+      allowed_actions: ["agent.inspect"],
+      automatic_actions: ["agent.inspect"],
+    },
+    "developer-default": {
+      allowed_actions: ["agent.inspect"],
+      automatic_actions: ["agent.inspect"],
+    },
+  },
+  provider_admission: {
+    claude: {
+      profiles: ["review-readonly"],
+      protocol: "claude-v1",
+      readonly_mode: "plan",
+    },
+    codex: {
+      profiles: ["review-readonly"],
+      protocol: "codex-v1",
+      readonly_mode: "read-only",
+    },
+    copilot: {
+      profiles: ["review-readonly"],
+      protocol: "acp-v1",
+      readonly_mode: "plan",
+    },
+    opencode: {
+      profiles: ["review-readonly"],
+      protocol: "opencode-v1",
+      readonly_mode: "plan",
+    },
+    pi: {
+      profiles: ["review-readonly"],
+      protocol: "pi-v1",
+      readonly_mode: "plan",
+    },
+    omp: {
+      profiles: ["developer-default", "review-readonly"],
+      protocol: "omp-rpc-v17",
+      readonly_mode: "read-only",
+    },
+  },
+  canonical_actions: ["agent.inspect"],
+  host_routes: {
+    get_agent_status: { action: "agent.inspect", canonicalizer: "agent-id-v1" },
+  },
+  risk_rules: {
+    "agent.inspect": { tier: "R0", treatment: "AUTOMATIC" },
+  },
+  grant_maxima: {
+    default_r2: { ttl_seconds: 1800, uses: 20 },
+    git_push_branch: { ttl_seconds: 600, uses: 3 },
+  },
+  sandbox: {
+    profile_protocol: "paseo-session-sandbox-v1",
+    model_gateway_protocol: "paseo-model-gateway-v1",
+    agent_socket_protocol: "paseo-agent-control-v1",
+    egress_protocol: "paseo-contained-egress-v1",
+    package_install_protocol: "paseo-package-install-sandbox-v1",
+    git_push_protocol: "paseo-git-push-sandbox-v1",
+    writable_provider: "omp",
+  },
+  defaults: {
+    unknown_action: "DENY",
+    unsupported_provider: "READ_ONLY",
+    missing_containment: "READ_ONLY",
+    missing_policy: "READ_ONLY",
+  },
+});
 
 describe("paseo daemon bootstrap", () => {
   afterEach(() => {
@@ -335,12 +408,17 @@ describe("paseo daemon bootstrap", () => {
       logger,
       mcpDebug: true,
     });
+    const callerAgentId = "00000000-0000-4000-8000-000000000001";
+    const capabilityToken = daemonHandle.daemon.agentManager.getMcpAuthToken(callerAgentId);
+    expect(capabilityToken).not.toBeNull();
 
     try {
-      const response = await fetch(`http://127.0.0.1:${daemonHandle.port}/mcp/agents`, {
+      const url = new URL(`http://127.0.0.1:${daemonHandle.port}/mcp/agents`);
+      url.searchParams.set("callerAgentId", callerAgentId);
+      const response = await fetch(url, {
         method: "POST",
         headers: {
-          Authorization: "Bearer secret-debug-token",
+          Authorization: `Bearer ${capabilityToken}`,
           Accept: "application/json, text/event-stream",
           "Content-Type": "application/json",
         },
@@ -360,7 +438,7 @@ describe("paseo daemon bootstrap", () => {
       expect(logs).toContain("[redacted]");
       expect(logs).toContain('"method":"tools/call"');
       expect(logs).toContain('"hasParams":true');
-      expect(logs).not.toContain("secret-debug-token");
+      expect(logs).not.toContain(capabilityToken ?? "");
       expect(logs).not.toContain("secret-body-token");
       expect(logs).not.toContain("apiKey");
     } finally {
@@ -583,6 +661,7 @@ async function beginDaemonShutdownWithAgentClosing(): Promise<BlockedDaemonShutd
   const daemonHandle = await createTestPaseoDaemon({
     cleanup: false,
     agentClients: createTestAgentClients({ closeSession: heldAgentClose.closeSession }),
+    authorizationPolicy: SHUTDOWN_AUTHORIZATION_POLICY,
   });
   const agentCwd = await mkdtemp(path.join(os.tmpdir(), "paseo-shutdown-agent-"));
   await daemonHandle.daemon.agentManager.createAgent(

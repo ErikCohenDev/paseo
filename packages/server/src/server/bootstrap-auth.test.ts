@@ -60,6 +60,141 @@ describe("daemon bearer auth", () => {
     }
   });
 
+  test("does not confer human approval authority when no password is configured", async () => {
+    const daemonHandle = await createTestPaseoDaemon();
+    const respondToPermission = vi
+      .spyOn(daemonHandle.daemon.agentManager, "respondToPermission")
+      .mockResolvedValue(undefined);
+    let ws: WebSocket | null = null;
+    try {
+      ({ ws } = await connectWebSocket({ port: daemonHandle.port }));
+      const outbound: unknown[] = [];
+      ws.on("message", (data) => outbound.push(JSON.parse(data.toString())));
+      ws.send(
+        JSON.stringify({
+          type: "hello",
+          clientId: "unauthenticated-approval-client",
+          clientType: "browser",
+          protocolVersion: 1,
+        }),
+      );
+      await vi.waitFor(() => {
+        expect(outbound).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              type: "session",
+              message: expect.objectContaining({
+                type: "status",
+                payload: expect.objectContaining({ status: "server_info" }),
+              }),
+            }),
+          ]),
+        );
+      });
+
+      ws.send(
+        JSON.stringify({
+          type: "session",
+          message: {
+            type: "agent_permission_response",
+            agentId: "agent-r2",
+            requestId: "pending-r2",
+            response: { behavior: "allow" },
+          },
+        }),
+      );
+      await vi.waitFor(() => {
+        expect(outbound).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              type: "session",
+              message: expect.objectContaining({
+                type: "rpc_error",
+                payload: expect.objectContaining({
+                  requestId: "pending-r2",
+                  error:
+                    "Request failed: Permission approval requires an authenticated human transport",
+                }),
+              }),
+            }),
+          ]),
+        );
+      });
+      expect(respondToPermission).not.toHaveBeenCalled();
+    } finally {
+      ws?.close();
+      await daemonHandle.close();
+    }
+  });
+
+  test("binds an authenticated WebSocket approval to its connection and exact request", async () => {
+    const daemonHandle = await createTestPaseoDaemon({
+      auth: { password: CORRECT_PASSWORD_HASH },
+    });
+    const respondToPermission = vi
+      .spyOn(daemonHandle.daemon.agentManager, "respondToPermission")
+      .mockResolvedValue(undefined);
+    let ws: WebSocket | null = null;
+    try {
+      ({ ws } = await connectWebSocket({
+        port: daemonHandle.port,
+        protocol: "paseo.bearer.correct-password",
+      }));
+      const outbound: unknown[] = [];
+      ws.on("message", (data) => outbound.push(JSON.parse(data.toString())));
+      ws.send(
+        JSON.stringify({
+          type: "hello",
+          clientId: "caller-supplied-client-id",
+          clientType: "browser",
+          protocolVersion: 1,
+        }),
+      );
+      await vi.waitFor(() => {
+        expect(outbound).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              type: "session",
+              message: expect.objectContaining({
+                type: "status",
+                payload: expect.objectContaining({ status: "server_info" }),
+              }),
+            }),
+          ]),
+        );
+      });
+
+      ws.send(
+        JSON.stringify({
+          type: "session",
+          message: {
+            type: "agent_permission_response",
+            agentId: "agent-r2",
+            requestId: "pending-r2",
+            response: { behavior: "allow" },
+          },
+        }),
+      );
+      await vi.waitFor(() => expect(respondToPermission).toHaveBeenCalledOnce());
+
+      expect(respondToPermission).toHaveBeenCalledWith(
+        "agent-r2",
+        "pending-r2",
+        { behavior: "allow" },
+        {
+          origin: "human-client",
+          approvalId: expect.stringMatching(/^human-transport:conn_[a-f0-9]{32}$/),
+        },
+      );
+      expect(respondToPermission.mock.calls[0]?.[3]?.approvalId).not.toContain(
+        "caller-supplied-client-id",
+      );
+    } finally {
+      ws?.close();
+      await daemonHandle.close();
+    }
+  });
+
   test("requires Authorization bearer on protected HTTP routes when password is configured", async () => {
     const daemonHandle = await createTestPaseoDaemon({
       auth: { password: CORRECT_PASSWORD_HASH },

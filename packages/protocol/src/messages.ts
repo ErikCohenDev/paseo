@@ -6,6 +6,10 @@ import { MAX_EXPLICIT_AGENT_TITLE_CHARS } from "./agent-title-limits.js";
 import { AgentProviderSchema } from "./provider-manifest.js";
 import { TOOL_CALL_ICON_NAMES } from "./agent-types.js";
 import {
+  AuthorizationResourceSchema,
+  AuthorizationRiskTierSchema,
+} from "./authorization.js";
+import {
   ChatCreateRequestSchema,
   ChatListRequestSchema,
   ChatInspectRequestSchema,
@@ -377,15 +381,28 @@ export const AgentPermissionResponseSchema: z.ZodType<AgentPermissionResponse> =
     }),
   ]);
 
+const CapabilityPermissionFactsSchema = z.object({
+  action: z.string().min(1),
+  toolName: z.string().min(1),
+  parametersDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  resource: AuthorizationResourceSchema,
+  riskTier: AuthorizationRiskTierSchema,
+  reasonCode: z.string().min(1),
+  policyDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  ttlSeconds: z.number().int().positive(),
+  uses: z.number().int().positive(),
+});
+
 export const AgentPermissionRequestPayloadSchema: z.ZodType<AgentPermissionRequest, unknown> =
   z.object({
     id: z.string(),
     provider: AgentProviderSchema,
     name: z.string(),
-    kind: z.enum(["tool", "plan", "question", "mode", "other"]),
+    kind: z.enum(["tool", "plan", "question", "mode", "capability", "other"]),
     title: z.string().optional(),
     description: z.string().optional(),
     input: z.record(z.string(), z.unknown()).optional(),
+    capability: CapabilityPermissionFactsSchema.optional(),
     detail: z.lazy(() => ToolCallDetailPayloadSchema).optional(),
     suggestions: z.array(AgentPermissionUpdateSchema).optional(),
     actions: z.array(AgentPermissionActionSchema).optional(),

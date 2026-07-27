@@ -194,6 +194,7 @@ class OmpHostToolRouter {
     try {
       const result = await this.catalog.executeTool(request.toolName, request.arguments, {
         signal: entry.controller.signal,
+        toolCallId: request.id,
         sendUpdate: (update) => {
           if (entry.canceled || entry.controller.signal.aborted) {
             return;

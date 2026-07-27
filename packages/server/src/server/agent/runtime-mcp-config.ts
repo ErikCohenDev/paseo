@@ -1,3 +1,5 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
+
 import type { AgentSessionConfig, McpServerConfig } from "./agent-sdk-types.js";
 
 const PASEO_MCP_SERVER_NAME = "paseo";
@@ -26,6 +28,30 @@ export function stripInternalPaseoMcpServer(config: AgentSessionConfig): AgentSe
   return next;
 }
 
+export function deriveAgentMcpAuthToken(masterToken: string, agentId: string): string {
+  return createHmac("sha256", masterToken)
+    .update(`paseo-agent-mcp-v1:${agentId}`, "utf8")
+    .digest("hex");
+}
+
+export function verifyAgentMcpAuthToken(input: {
+  masterToken: string | null;
+  agentId: string;
+  authorizationHeader: string | undefined;
+}): boolean {
+  if (!input.masterToken || !input.authorizationHeader?.startsWith("Bearer ")) {
+    return false;
+  }
+  const presented = input.authorizationHeader.slice("Bearer ".length);
+  const expected = deriveAgentMcpAuthToken(input.masterToken, input.agentId);
+  const presentedBuffer = Buffer.from(presented, "utf8");
+  const expectedBuffer = Buffer.from(expected, "utf8");
+  return (
+    presentedBuffer.length === expectedBuffer.length &&
+    timingSafeEqual(presentedBuffer, expectedBuffer)
+  );
+}
+
 export function withRuntimePaseoMcpServer(params: {
   config: AgentSessionConfig;
   agentId: string;
@@ -49,7 +75,11 @@ export function withRuntimePaseoMcpServer(params: {
         type: "http",
         url: `${params.mcpBaseUrl}?callerAgentId=${params.agentId}`,
         ...(params.mcpAuthToken
-          ? { headers: { Authorization: `Bearer ${params.mcpAuthToken}` } }
+          ? {
+              headers: {
+                Authorization: `Bearer ${deriveAgentMcpAuthToken(params.mcpAuthToken, params.agentId)}`,
+              },
+            }
           : {}),
       },
       ...storedConfig.mcpServers,

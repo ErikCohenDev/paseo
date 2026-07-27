@@ -1958,11 +1958,12 @@ test("createAgent injects the MCP auth token as a bearer header into the launch 
     { workspaceId: undefined },
   );
 
-  expect(manager.getMcpAuthToken()).toBe("cap-token");
+  const agentMcpToken = manager.getMcpAuthToken(snapshot.id);
+  expect(agentMcpToken).not.toBe("cap-token");
   expect(client.lastConfig?.mcpServers?.paseo).toEqual({
     type: "http",
     url: `http://127.0.0.1:6767/mcp/agents?callerAgentId=${snapshot.id}`,
-    headers: { Authorization: "Bearer cap-token" },
+    headers: { Authorization: `Bearer ${agentMcpToken}` },
   });
 
   rmSync(workdir, { recursive: true, force: true });
@@ -8484,4 +8485,213 @@ test("onWorkspaceStateMayHaveChanged is not called for running shell tool calls"
   await manager.runAgent(snapshot.id, { text: "merge it" });
 
   expect(onWorkspaceStateMayHaveChanged).not.toHaveBeenCalled();
+});
+
+test("authorization lifecycle registers sessions before returning and revokes them on close", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-authorization-"));
+  const register = vi.fn(async () => undefined);
+  const revoke = vi.fn();
+  const manager = new AgentManager({
+    clients: { codex: new TestAgentClient() },
+    logger,
+    authorizationLifecycle: {
+      admitLaunch: vi.fn(async () => undefined),
+      register,
+      revoke,
+      respondToCapabilityPermission: vi.fn(async () => undefined),
+    },
+  });
+
+  const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, randomUUID(), {
+    workspaceId: "workspace-1",
+  });
+  expect(register).toHaveBeenCalledWith(expect.objectContaining({ id: agent.id }));
+
+  await manager.closeAgent(agent.id);
+  expect(revoke).toHaveBeenCalledWith(agent.id);
+});
+
+test("authorization lifecycle registration failure closes and rejects the session", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-authorization-failure-"));
+  const client = new HeldAgentCreationClient();
+  const manager = new AgentManager({
+    clients: { codex: client },
+    logger,
+    authorizationLifecycle: {
+      admitLaunch: vi.fn(async () => undefined),
+      register: async () => {
+        throw new Error("attestation rejected");
+      },
+      revoke: vi.fn(),
+      respondToCapabilityPermission: vi.fn(async () => undefined),
+    },
+  });
+
+  const creation = manager.createAgent(
+    { provider: "codex", cwd: workdir },
+    randomUUID(),
+    { workspaceId: "workspace-1" },
+  );
+  await client.waitForCreationToStart();
+  client.finishCreating();
+
+  await expect(creation).rejects.toThrow("attestation rejected");
+  expect(client.createdSessionClosed).toBe(true);
+});
+
+test.each(["create", "resume", "import", "draft commands", "draft features"] as const)(
+  "authorization admission rejects %s before any provider client invocation",
+  async (operation) => {
+    const workdir = mkdtempSync(join(tmpdir(), "agent-manager-prelaunch-admission-"));
+    const providerInvocation = vi.fn();
+    const client: AgentClient = {
+      provider: "codex",
+      capabilities: TEST_CAPABILITIES,
+      isAvailable: async () => {
+        providerInvocation("isAvailable");
+        return true;
+      },
+      fetchCatalog: async () => {
+        providerInvocation("fetchCatalog");
+        return { models: [], modes: [] };
+      },
+      createSession: async () => {
+        providerInvocation("createSession");
+        throw new Error("provider should not be invoked");
+      },
+      resumeSession: async () => {
+        providerInvocation("resumeSession");
+        throw new Error("provider should not be invoked");
+      },
+      importSession: async () => {
+        providerInvocation("importSession");
+        throw new Error("provider should not be invoked");
+      },
+    };
+    const admitLaunch = vi.fn(async () => {
+      throw new Error("launch admission rejected");
+    });
+    const manager = new AgentManager({
+      clients: { codex: client },
+      logger,
+      authorizationLifecycle: {
+        admitLaunch,
+        register: vi.fn(async () => undefined),
+        revoke: vi.fn(),
+        respondToCapabilityPermission: vi.fn(async () => undefined),
+      },
+    });
+    const config = {
+      provider: "codex" as const,
+      cwd: workdir,
+      model: "gpt-5.4",
+      modeId: "default",
+    };
+
+    let launch: Promise<unknown>;
+    if (operation === "create") {
+      launch = manager.createAgent(config, randomUUID(), { workspaceId: "workspace-1" });
+    } else if (operation === "resume") {
+      launch = manager.resumeAgentFromPersistence(
+        { provider: "codex", sessionId: "provider-session", metadata: config },
+        undefined,
+        randomUUID(),
+        { workspaceId: "workspace-1" },
+      );
+    } else if (operation === "import") {
+      launch = manager.importProviderSession({
+        provider: "codex",
+        providerHandleId: "provider-session",
+        cwd: workdir,
+        workspaceId: "workspace-1",
+      });
+    } else if (operation === "draft commands") {
+      launch = manager.listDraftCommands(config);
+    } else {
+      launch = manager.listDraftFeatures(config);
+    }
+
+    await expect(launch).rejects.toThrow("launch admission rejected");
+    expect(providerInvocation).not.toHaveBeenCalled();
+    expect(admitLaunch).toHaveBeenCalledTimes(1);
+    if (operation.startsWith("draft")) {
+      expect(admitLaunch).toHaveBeenCalledWith(
+        expect.objectContaining({ requestedProfile: "review-readonly" }),
+      );
+    }
+  },
+);
+
+test("runtime config mutations revoke before provider calls and re-register only on success", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-authorization-mutation-"));
+  const events: string[] = [];
+  class AuthorizationMutationSession extends TestAgentSession {
+    override async setMode(): Promise<void> {
+      events.push("provider:mode");
+    }
+
+    async setModel(modelId: string | null): Promise<void> {
+      events.push("provider:model");
+      if (modelId === "fail") {
+        throw new Error("model mutation failed");
+      }
+    }
+
+    async setThinkingOption(): Promise<void> {
+      events.push("provider:thinking");
+    }
+
+    async setFeature(): Promise<void> {
+      events.push("provider:feature");
+    }
+  }
+  class AuthorizationMutationClient extends TestAgentClient {
+    override async createSession(config: AgentSessionConfig): Promise<AgentSession> {
+      return new AuthorizationMutationSession(config);
+    }
+  }
+  const manager = new AgentManager({
+    clients: { codex: new AuthorizationMutationClient() },
+    logger,
+    authorizationLifecycle: {
+      admitLaunch: vi.fn(async () => undefined),
+      register: vi.fn(async () => {
+        events.push("register");
+      }),
+      revoke: vi.fn(() => {
+        events.push("revoke");
+      }),
+      respondToCapabilityPermission: vi.fn(async () => undefined),
+    },
+  });
+  const agent = await manager.createAgent(
+    {
+      provider: "codex",
+      cwd: workdir,
+      model: "gpt-5.4",
+      modeId: "default",
+    },
+    randomUUID(),
+    { workspaceId: "workspace-1" },
+  );
+
+  events.length = 0;
+  await manager.setAgentMode(agent.id, "plan");
+  expect(events).toEqual(["revoke", "provider:mode", "register"]);
+
+  events.length = 0;
+  await manager.setAgentModel(agent.id, "gpt-5.4-mini");
+  expect(events).toEqual(["revoke", "provider:model", "register"]);
+
+  events.length = 0;
+  await manager.setAgentThinkingOption(agent.id, "high");
+  expect(events).toEqual(["revoke", "provider:thinking", "register"]);
+
+  events.length = 0;
+  await manager.setAgentFeature(agent.id, "voice", true);
+  expect(events).toEqual(["revoke", "provider:feature", "register"]);
+
+  events.length = 0;
+  await expect(manager.setAgentModel(agent.id, "fail")).rejects.toThrow("model mutation failed");
+  expect(events).toEqual(["revoke", "provider:model"]);
 });

@@ -2,12 +2,14 @@ import express from "express";
 import { createServer as createHTTPServer, type IncomingMessage, type ServerResponse } from "http";
 import { constants, existsSync, unlinkSync } from "fs";
 import { open } from "fs/promises";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { hostname as getHostname } from "node:os";
 import path from "node:path";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { Logger } from "pino";
 import { z } from "zod";
+import { getParentAgentIdFromLabels } from "@getpaseo/protocol/agent-labels";
+import type { RuntimeAttestation } from "@getpaseo/protocol/authorization";
 import { createBranchChangeRouteHandler } from "./script-route-branch-handler.js";
 
 export type ListenTarget =
@@ -126,16 +128,47 @@ import type { OpenAiSpeechProviderConfig } from "./speech/providers/openai/confi
 import type { LocalSpeechProviderConfig } from "./speech/providers/local/config.js";
 import type { RequestedSpeechProviders } from "./speech/speech-types.js";
 import { createSpeechService } from "./speech/speech-runtime.js";
-import { AgentManager } from "./agent/agent-manager.js";
+import {
+  AgentManager,
+  type AgentAuthorizationLaunchInput,
+  type AgentAuthorizationLifecycle,
+} from "./agent/agent-manager.js";
 import { AgentStorage } from "./agent/agent-storage.js";
 import { attachAgentStoragePersistence } from "./persistence-hooks.js";
 import { createAgentMcpServer } from "./agent/mcp-server.js";
+import { verifyAgentMcpAuthToken } from "./agent/runtime-mcp-config.js";
 import {
   createPaseoToolCatalog,
   type PaseoToolHostDependencies,
 } from "./agent/tools/paseo-tools.js";
+import { PublicReadBroker } from "./agent/authorization/egress/public-read.js";
+import { loadInstalledEgressRuntime } from "./agent/authorization/egress/runtime-controls.js";
+import { createGitHubGitPushControl } from "./agent/authorization/egress/github-git-push-control.js";
+import {
+  ContainedGitPushSandbox,
+  GitPushBroker,
+  type GitBranchProtection,
+} from "./agent/authorization/egress/git-push.js";
 import type { PaseoToolRuntimeContext } from "./agent/tools/types.js";
 import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
+import { AuthorizationAuditWriter } from "./agent/authorization/audit-writer.js";
+import { deriveAuthorizationEnvelope } from "./agent/authorization/envelope.js";
+import { AuthorizationEngine } from "./agent/authorization/engine.js";
+import {
+  canonicalizePolicyValue,
+  loadPermissionPolicy,
+  type PermissionPolicyLoadResult,
+} from "./agent/authorization/policy-loader.js";
+import {
+  admitProvider,
+  type ProviderAdmissionDecision,
+} from "./agent/authorization/provider-admission.js";
+import {
+  attestOmpContainment,
+  type OmpContainmentEnvironment,
+} from "./agent/containment/attestation.js";
+import { loadInstalledOmpContainmentEnvironment } from "./agent/containment/runtime-controls.js";
+import { runGitCommand } from "../utils/run-git-command.js";
 import { bootstrapWorkspaceRegistries } from "./workspace-registry-bootstrap.js";
 import { WorkspaceReconciliationService } from "./workspace-reconciliation-service.js";
 import { FileBackedProjectRegistry, FileBackedWorkspaceRegistry } from "./workspace-registry.js";
@@ -188,7 +221,6 @@ import { terminateWithTreeKill } from "../utils/tree-kill.js";
 import { isHostnameAllowed, type HostnamesConfig } from "./hostnames.js";
 import {
   createRequireBearerMiddleware,
-  isAgentMcpRequestAuthorized,
   type DaemonAuthConfig,
 } from "./auth.js";
 import { createWebUiMiddleware } from "./web-ui.js";
@@ -451,6 +483,15 @@ export interface PaseoDaemonDependencies {
   hubRelationshipClock?: HubRelationshipClock;
   hubRelationshipRetryPolicy?: HubRelationshipRetryPolicy;
   createHubDaemonId?: () => string;
+  authorizationPolicy?: PermissionPolicyLoadResult;
+  egress?: Partial<
+    Pick<
+      PaseoToolHostDependencies,
+      "publicReadBroker" | "packageInstallBroker" | "gitPushBroker" | "acquireGitPushCredential"
+    >
+  > & {
+    gitBranchProtection?: GitBranchProtection;
+  };
 }
 
 function createBootstrapManagedProcessRegistry(
@@ -527,6 +568,199 @@ function createInitialMutableDaemonConfig(config: PaseoDaemonConfig): MutableDae
   return initialConfig;
 }
 
+interface AuthorizationWorkspaceEvidence {
+  workspaceId: string;
+  workspaceRoot: string;
+  managed: boolean;
+  clean: boolean;
+  recoveryPoint: string | null;
+}
+
+export interface CreateAgentAuthorizationLifecycleOptions {
+  policy: PermissionPolicyLoadResult;
+  engine: Pick<
+    AuthorizationEngine,
+    "getEnvelope" | "registerEnvelope" | "respondToCapabilityPermission" | "revokeAgent"
+  >;
+  workspaceRegistry: Pick<FileBackedWorkspaceRegistry, "get"> | null;
+  workspaceGitService: Pick<WorkspaceGitServiceImpl, "getSnapshot">;
+  logger: Logger;
+  containmentEnvironment?: OmpContainmentEnvironment;
+}
+
+function createRuntimeAttestation(
+  config: AgentAuthorizationLaunchInput["config"],
+  containmentEnvironment: OmpContainmentEnvironment,
+): RuntimeAttestation {
+  const serializedConfig = JSON.stringify(config);
+  const runtimeConfigDigest = createHash("sha256")
+    .update(canonicalizePolicyValue(JSON.parse(serializedConfig)), "utf8")
+    .digest("hex");
+  if (config.provider !== "omp") {
+    return {
+      protocol: "paseo-session-sandbox-v1",
+      contained: false,
+      launcherDigest: null,
+      sandboxProfileDigest: null,
+      modelGatewayProtocol: "paseo-model-gateway-v1",
+      runtimeConfigDigest,
+    };
+  }
+
+  const attestation = attestOmpContainment(containmentEnvironment);
+  return {
+    protocol: attestation.protocol,
+    contained: true,
+    launcherDigest: attestation.launcherSha256,
+    sandboxProfileDigest: attestation.profileSha256,
+    modelGatewayProtocol: "paseo-model-gateway-v1",
+    runtimeConfigDigest,
+  };
+}
+
+function assertLaunchAdmitted(
+  provider: string,
+  admission: ProviderAdmissionDecision,
+  workspace: AuthorizationWorkspaceEvidence | null,
+): void {
+  if (admission.reason !== "admitted") {
+    throw new Error(`Provider '${provider}' authorization admission denied: ${admission.reason}`);
+  }
+  if (
+    admission.profile === "developer-default" &&
+    (!admission.writable ||
+      workspace === null ||
+      !workspace.managed ||
+      !workspace.clean ||
+      workspace.recoveryPoint === null)
+  ) {
+    throw new Error(
+      "Developer-default authorization requires a managed, clean workspace with a recovery point",
+    );
+  }
+}
+
+function enforceRuntimeProfile(
+  config: AgentAuthorizationLaunchInput["config"],
+  admission: ProviderAdmissionDecision,
+): void {
+  if (admission.profile !== "review-readonly" || !admission.runtimeMode) {
+    return;
+  }
+  config.modeId = admission.runtimeMode;
+  config.networkAccess = false;
+  config.webSearch = false;
+  if (config.provider === "codex") {
+    config.approvalPolicy = "on-request";
+    config.sandboxMode = "read-only";
+  }
+}
+
+export function createAgentAuthorizationLifecycle(
+  options: CreateAgentAuthorizationLifecycleOptions,
+): AgentAuthorizationLifecycle {
+  const containmentEnvironment = options.containmentEnvironment ?? process.env;
+  const inspectWorkspace = async (
+    input: Pick<AgentAuthorizationLaunchInput, "agentId" | "config" | "workspaceId">,
+  ): Promise<AuthorizationWorkspaceEvidence> => {
+    const workspace = input.workspaceId
+      ? await options.workspaceRegistry?.get(input.workspaceId)
+      : null;
+    const workspaceRoot = workspace?.cwd ?? input.config.cwd;
+    const managed = workspace != null && workspace.archivedAt === null;
+    let clean = false;
+    let recoveryPoint: string | null = null;
+    try {
+      const snapshot = await options.workspaceGitService.getSnapshot(workspaceRoot, {
+        force: true,
+        reason: "authorization-attestation",
+      });
+      clean = snapshot.git.isGit && snapshot.git.isDirty === false;
+      if (clean) {
+        const revision = await runGitCommand(["rev-parse", "HEAD"], {
+          cwd: workspaceRoot,
+          logger: options.logger,
+        });
+        const commit = revision.stdout.trim();
+        recoveryPoint = commit ? `commit:${commit}` : null;
+      }
+    } catch {
+      clean = false;
+      recoveryPoint = null;
+    }
+    return {
+      workspaceId: input.workspaceId ?? `unmanaged:${input.agentId ?? "draft"}`,
+      workspaceRoot,
+      managed,
+      clean,
+      recoveryPoint,
+    };
+  };
+
+  return {
+    admitLaunch: async (input) => {
+      const runtimeAttestation = createRuntimeAttestation(input.config, containmentEnvironment);
+      const admission = admitProvider({
+        policy: options.policy,
+        provider: input.config.provider,
+        requestedProfile: input.requestedProfile,
+        contained: runtimeAttestation.contained,
+      });
+      const workspace =
+        admission.profile === "developer-default" ? await inspectWorkspace(input) : null;
+      assertLaunchAdmitted(input.config.provider, admission, workspace);
+      enforceRuntimeProfile(input.config, admission);
+    },
+    register: async (agent, input) => {
+      options.engine.revokeAgent(agent.id);
+      if (!agent.session?.id) {
+        throw new Error(`Agent ${agent.id} has no provider session identity`);
+      }
+      const runtimeAttestation = createRuntimeAttestation(agent.config, containmentEnvironment);
+      const workspace = await inspectWorkspace({
+        agentId: agent.id,
+        config: agent.config,
+        workspaceId: agent.workspaceId,
+      });
+      const admission = admitProvider({
+        policy: options.policy,
+        provider: agent.provider,
+        requestedProfile: input?.requestedProfile,
+        contained: runtimeAttestation.contained,
+      });
+      assertLaunchAdmitted(agent.provider, admission, workspace);
+      const parentAgentId = getParentAgentIdFromLabels(agent.labels);
+      const parentEnvelope = parentAgentId ? options.engine.getEnvelope(parentAgentId) : null;
+      const envelope = await deriveAuthorizationEnvelope({
+        policyDigest: options.policy.status === "ready" ? options.policy.digest : "0".repeat(64),
+        agentId: agent.id,
+        sessionId: agent.session.id,
+        provider: agent.provider,
+        workspaceId: workspace.workspaceId,
+        workspaceRoot: workspace.workspaceRoot,
+        cwd: agent.cwd,
+        admission,
+        runtimeAttestation,
+        workspaceManaged: workspace.managed,
+        workspaceClean: workspace.clean,
+        recoveryPoint: workspace.recoveryPoint,
+        parent: parentEnvelope ?? undefined,
+        delegatedWorkspace:
+          parentEnvelope != null &&
+          workspace.managed &&
+          parentEnvelope.workspaceId !== agent.workspaceId,
+      });
+      options.engine.registerEnvelope(envelope);
+    },
+    respondToCapabilityPermission: async (input) => {
+      await options.engine.respondToCapabilityPermission(input);
+    },
+    revoke: (agentId) => {
+      options.engine.revokeAgent(agentId);
+    },
+  };
+}
+
 export async function createPaseoDaemon(
   config: PaseoDaemonConfig,
   rootLogger: Logger,
@@ -546,6 +780,50 @@ export async function createPaseoDaemon(
 
   const serverId = getOrCreateServerId(config.paseoHome, { logger });
   const daemonKeyPair = await loadOrCreateDaemonKeyPair(config.paseoHome, logger);
+  const authorizationPolicy =
+    dependencies.authorizationPolicy ??
+    (await loadPermissionPolicy(path.join(config.paseoHome, "policy", "permission-policy.json")));
+  const installedContainmentEnvironment = await loadInstalledOmpContainmentEnvironment(
+    config.paseoHome,
+  );
+  const ompContainmentEnvironment: NodeJS.ProcessEnv = {
+    ...process.env,
+    ...(installedContainmentEnvironment ?? {}),
+  };
+  const installedEgressRuntime =
+    dependencies.egress?.packageInstallBroker && dependencies.egress?.gitPushBroker
+      ? null
+      : await loadInstalledEgressRuntime(config.paseoHome);
+  const installedGitHubControl =
+    installedEgressRuntime &&
+    (!dependencies.egress?.gitBranchProtection || !dependencies.egress?.acquireGitPushCredential)
+      ? await createGitHubGitPushControl()
+      : null;
+  const gitBranchProtection =
+    dependencies.egress?.gitBranchProtection ?? installedGitHubControl?.branchProtection;
+  const installedGitPushBroker =
+    !dependencies.egress?.gitPushBroker && installedEgressRuntime && gitBranchProtection
+      ? new GitPushBroker(
+          new ContainedGitPushSandbox(
+            installedEgressRuntime.gitCaptureRunner,
+            installedEgressRuntime.gitPushRunner,
+          ),
+          gitBranchProtection,
+        )
+      : undefined;
+  const authorizationAuditKey = createHash("sha256")
+    .update(daemonKeyPair.keyPair.secretKey)
+    .update("paseo-authorization-audit-v1", "utf8")
+    .digest();
+  const authorizationAudit = new AuthorizationAuditWriter(
+    path.join(config.paseoHome, "audit", "authorization.jsonl"),
+    authorizationAuditKey,
+  );
+  await authorizationAudit.initialize();
+  const authorizationEngine = new AuthorizationEngine({
+    policy: authorizationPolicy,
+    audit: authorizationAudit,
+  });
   const managedProcesses = createBootstrapManagedProcessRegistry(config, logger);
   // Reconcile the helper-process ledger in the background so it never blocks the
   // daemon from coming up; terminating a live leftover can take a few seconds.
@@ -809,6 +1087,7 @@ export async function createPaseoDaemon(
     managedProcesses,
     isDev: config.isDev === true,
     extraClients: config.agentClients,
+    ompContainmentEnvironment,
   });
   const initialAgentManagerState = providerSnapshotManager.getAgentManagerProviderState();
   const agentManager = new AgentManager({
@@ -821,6 +1100,14 @@ export async function createPaseoDaemon(
     },
     mcpAuthToken: agentMcpAuthToken,
     logger,
+    authorizationLifecycle: createAgentAuthorizationLifecycle({
+      policy: authorizationPolicy,
+      engine: authorizationEngine,
+      workspaceRegistry,
+      workspaceGitService,
+      logger,
+      containmentEnvironment: ompContainmentEnvironment,
+    }),
   });
 
   const detachAgentStoragePersistence = attachAgentStoragePersistence(
@@ -1252,6 +1539,7 @@ export async function createPaseoDaemon(
     agentManager,
     agentStorage,
     terminalManager,
+    authorizationEngine,
     getDaemonTcpPort: () => (boundListenTarget?.type === "tcp" ? boundListenTarget.port : null),
     scheduleService,
     providerSnapshotManager,
@@ -1304,6 +1592,12 @@ export async function createPaseoDaemon(
     resolveSpeakHandler: (agentId) => wsServer?.resolveVoiceSpeakHandler(agentId) ?? null,
     resolveCallerContext: (agentId) => wsServer?.resolveVoiceCallerContext(agentId) ?? null,
     logger,
+    publicReadBroker: dependencies.egress?.publicReadBroker ?? new PublicReadBroker(),
+    packageInstallBroker:
+      dependencies.egress?.packageInstallBroker ?? installedEgressRuntime?.packageInstallBroker,
+    gitPushBroker: dependencies.egress?.gitPushBroker ?? installedGitPushBroker,
+    acquireGitPushCredential:
+      dependencies.egress?.acquireGitPushCredential ?? installedGitHubControl?.acquireCredential,
   });
   const createAgentToolCatalog = (runtime: PaseoToolRuntimeContext) =>
     createPaseoToolCatalog(createAgentToolHostDependencies(runtime));
@@ -1345,16 +1639,20 @@ export async function createPaseoDaemon(
       req: express.Request,
       res: express.Response,
     ): Promise<void> => {
-      // This route is exempt from the global daemon-password middleware, so it
-      // authenticates here using the injected capability token (or a valid
-      // daemon password). Without this, a password-protected daemon would be
-      // wide open on its agent control plane.
+      const callerAgentIdRaw = req.query.callerAgentId;
+      const callerAgentId =
+        typeof callerAgentIdRaw === "string"
+          ? callerAgentIdRaw
+          : Array.isArray(callerAgentIdRaw) && typeof callerAgentIdRaw[0] === "string"
+            ? callerAgentIdRaw[0]
+            : null;
       if (
-        !(await isAgentMcpRequestAuthorized({
-          password: config.auth?.password,
-          capabilityToken: agentMcpAuthToken,
+        !callerAgentId ||
+        !verifyAgentMcpAuthToken({
+          masterToken: agentMcpAuthToken,
+          agentId: callerAgentId,
           authorizationHeader: req.header("authorization"),
-        }))
+        })
       ) {
         res.status(401).json({ error: "Unauthorized" });
         return;
@@ -1385,13 +1683,6 @@ export async function createPaseoDaemon(
             id: null,
           });
           return;
-        }
-        const callerAgentIdRaw = req.query.callerAgentId;
-        let callerAgentId: string | undefined;
-        if (typeof callerAgentIdRaw === "string") {
-          callerAgentId = callerAgentIdRaw;
-        } else if (Array.isArray(callerAgentIdRaw) && typeof callerAgentIdRaw[0] === "string") {
-          callerAgentId = callerAgentIdRaw[0];
         }
         const { server, transport } = await createAgentMcpSession(callerAgentId);
         res.on("close", () => {
@@ -1641,6 +1932,7 @@ export async function createPaseoDaemon(
     agentManager.prepareForShutdown();
     await closeAllAgents(logger, agentManager);
     await agentManager.flushForShutdown().catch(() => undefined);
+    await authorizationAudit.close();
     detachAgentStoragePersistence();
     await agentStorage.flush().catch(() => undefined);
     await providerSnapshotManager.shutdown();

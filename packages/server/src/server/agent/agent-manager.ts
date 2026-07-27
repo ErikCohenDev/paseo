@@ -10,6 +10,10 @@ import {
   isDelegatedAgent,
   PARENT_AGENT_ID_LABEL,
 } from "@getpaseo/protocol/agent-labels";
+import type {
+  AuthorizationDecision,
+  AuthorizationRequest,
+} from "@getpaseo/protocol/authorization";
 import type { Logger } from "pino";
 import { z } from "zod";
 import type { TerminalManager } from "../../terminal/terminal-manager.js";
@@ -65,7 +69,11 @@ import { AgentRunState, type ForegroundTurnWaiter } from "./agent-run-state.js";
 import { getAgentProviderDefinition } from "@getpaseo/protocol/provider-manifest";
 import { invokeRewindCapability, type RewindMode } from "./rewind/rewind.js";
 import { isSystemInjectedEnvelope } from "./agent-prompt.js";
-import { stripInternalPaseoMcpServer, withRuntimePaseoMcpServer } from "./runtime-mcp-config.js";
+import {
+  deriveAgentMcpAuthToken,
+  stripInternalPaseoMcpServer,
+  withRuntimePaseoMcpServer,
+} from "./runtime-mcp-config.js";
 import { resolveCreateAgentTitles } from "./create-agent-title.js";
 import type { PaseoToolCatalogFactory } from "./tools/types.js";
 import {
@@ -238,6 +246,29 @@ export interface CreateAgentOptions {
   owner?: AgentOwner;
 }
 
+export interface AgentAuthorizationLaunchInput {
+  agentId?: string;
+  config: AgentSessionConfig;
+  workspaceId?: string;
+  labels?: Record<string, string>;
+  requestedProfile?: "developer-default" | "review-readonly";
+}
+
+export interface AgentAuthorizationLifecycle {
+  admitLaunch(input: AgentAuthorizationLaunchInput): Promise<void>;
+  register(
+    agent: ManagedAgent,
+    input?: Pick<AgentAuthorizationLaunchInput, "requestedProfile">,
+  ): Promise<void>;
+  revoke(agentId: string): void;
+  respondToCapabilityPermission(input: {
+    agentId: string;
+    requestId: string;
+    behavior: "allow" | "deny";
+    approvalId: string;
+  }): Promise<void>;
+}
+
 export interface AgentManagerOptions {
   clients?: ProviderClientMap;
   providerDefinitions?: ProviderEnabledMap;
@@ -255,6 +286,7 @@ export interface AgentManagerOptions {
   agentStreamCoalesceWindowMs?: number;
   rescueTimeouts?: AgentManagerRescueTimeouts;
   logger: Logger;
+  authorizationLifecycle?: AgentAuthorizationLifecycle;
 }
 
 export interface WaitForAgentOptions {
@@ -598,6 +630,7 @@ export class AgentManager {
   private onWorkspaceStateMayHaveChanged?: (params: { cwd: string }) => void;
   private logger: Logger;
   private readonly rescueTimeouts: Required<AgentManagerRescueTimeouts>;
+  private readonly authorizationLifecycle: AgentAuthorizationLifecycle | null;
   private acceptingAgentRegistrations = true;
 
   constructor(options: AgentManagerOptions) {
@@ -608,6 +641,7 @@ export class AgentManager {
     this.onWorkspaceStateMayHaveChanged = options?.onWorkspaceStateMayHaveChanged;
     this.mcpBaseUrl = options?.mcpBaseUrl ?? null;
     this.mcpAuthToken = options?.mcpAuthToken ?? null;
+    this.authorizationLifecycle = options.authorizationLifecycle ?? null;
     this.configurePaseoTools(options);
     this.appendSystemPrompt = options.appendSystemPrompt ?? "";
     this.logger = options.logger.child({ module: "agent", component: "agent-manager" });
@@ -693,8 +727,10 @@ export class AgentManager {
    * session to authenticate its own MCP connection. Stays in the daemon — never
    * sent to remote clients.
    */
-  getMcpAuthToken(): string | null {
-    return this.mcpAuthToken;
+  getMcpAuthToken(agentId: string): string | null {
+    return this.mcpAuthToken
+      ? deriveAgentMcpAuthToken(this.mcpAuthToken, validateAgentId(agentId, "getMcpAuthToken"))
+      : null;
   }
 
   setAppendSystemPrompt(prompt: string | null | undefined): void {
@@ -896,6 +932,16 @@ export class AgentManager {
   }
 
   async listDraftCommands(config: AgentSessionConfig): Promise<AgentSlashCommand[]> {
+    const explicitModel =
+      typeof config.model === "string" &&
+      config.model.trim().length > 0 &&
+      config.model.trim() !== "default";
+    if (explicitModel) {
+      await this.authorizationLifecycle?.admitLaunch({
+        config,
+        requestedProfile: "review-readonly",
+      });
+    }
     const normalizedConfig = await this.normalizeConfig(config, { resolveDefaultModel: false });
     const client = this.requireClient(normalizedConfig.provider);
     if (!normalizedConfig.model) {
@@ -933,6 +979,16 @@ export class AgentManager {
   }
 
   async listDraftFeatures(config: AgentSessionConfig): Promise<AgentFeature[]> {
+    const explicitModel =
+      typeof config.model === "string" &&
+      config.model.trim().length > 0 &&
+      config.model.trim() !== "default";
+    if (explicitModel) {
+      await this.authorizationLifecycle?.admitLaunch({
+        config,
+        requestedProfile: "review-readonly",
+      });
+    }
     const normalizedConfig = await this.normalizeConfig(config, { resolveDefaultModel: false });
     const client = this.requireClient(normalizedConfig.provider);
     if (!normalizedConfig.model) {
@@ -1038,6 +1094,13 @@ export class AgentManager {
     this.assertAcceptingAgentRegistrations();
     const resolvedAgentId = validateAgentId(agentId ?? this.idFactory(), "createAgent");
     await this.deleteAgentState(resolvedAgentId);
+    this.requireEnabledProvider(config.provider);
+    await this.authorizationLifecycle?.admitLaunch({
+      agentId: resolvedAgentId,
+      config,
+      workspaceId: options.workspaceId,
+      labels: options.labels,
+    });
     const { storedConfig, launchConfig } = await this.prepareSessionConfig(
       config,
       resolvedAgentId,
@@ -1051,12 +1114,13 @@ export class AgentManager {
     const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
     const createOptions = this.buildCreateSessionOptions(options);
     const session = await client.createSession(providerLaunchConfig, launchContext, createOptions);
-    return this.registerSession(session, storedConfig, resolvedAgentId, {
+    const agent = await this.registerSession(session, storedConfig, resolvedAgentId, {
       labels: options.labels,
       initialTitle: options.initialTitle,
       workspaceId: options.workspaceId,
       owner: options.owner,
     });
+    return this.authorizeRegisteredSession(agent);
   }
 
   private buildCreateSessionOptions(options?: {
@@ -1113,6 +1177,15 @@ export class AgentManager {
       ...overrides,
       provider: handle.provider,
     } as AgentSessionConfig;
+    const requestedProfile =
+      resumeOptions?.purpose === "history" ? ("review-readonly" as const) : undefined;
+    await this.authorizationLifecycle?.admitLaunch({
+      agentId: resolvedAgentId,
+      config: mergedConfig,
+      workspaceId: options?.workspaceId,
+      labels: options?.labels,
+      requestedProfile,
+    });
     const { storedConfig, launchConfig } = await this.prepareSessionConfig(
       mergedConfig,
       resolvedAgentId,
@@ -1133,10 +1206,11 @@ export class AgentManager {
       launchContext,
       resumeOptions,
     );
-    return this.registerSession(session, storedConfig, resolvedAgentId, {
+    const agent = await this.registerSession(session, storedConfig, resolvedAgentId, {
       ...options,
       persistence: handle,
     });
+    return this.authorizeRegisteredSession(agent, requestedProfile);
   }
 
   importProviderSession(input: {
@@ -1159,6 +1233,15 @@ export class AgentManager {
     this.assertAcceptingAgentRegistrations();
     const resolvedAgentId = validateAgentId(this.idFactory(), "importProviderSession");
     this.requireEnabledProvider(input.provider);
+    await this.authorizationLifecycle?.admitLaunch({
+      agentId: resolvedAgentId,
+      config: {
+        provider: input.provider,
+        cwd: input.cwd,
+      },
+      workspaceId: input.workspaceId,
+      labels: input.labels,
+    });
 
     const client = await this.requireAvailableClient({ provider: input.provider });
     if (!client.importSession) {
@@ -1200,6 +1283,7 @@ export class AgentManager {
         initialTitle,
         publishWhenReady: true,
       });
+      await this.authorizeRegisteredSession(agent);
       for (const event of imported.providerSubagentEvents ?? []) {
         const update = this.providerSubagents.apply(agent.id, event.provider, event.event);
         this.dispatch({ type: "provider_subagent", event: update });
@@ -1252,6 +1336,13 @@ export class AgentManager {
       ...overrides,
       provider,
     } as AgentSessionConfig;
+    await this.authorizationLifecycle?.admitLaunch({
+      agentId,
+      config: refreshConfig,
+      workspaceId: existing.workspaceId,
+      labels: existing.labels,
+    });
+    this.authorizationLifecycle?.revoke(agentId);
     const { storedConfig, launchConfig } = await this.prepareSessionConfig(refreshConfig, agentId);
     const launchContext = await this.buildLaunchContext(agentId, client);
     const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
@@ -1284,7 +1375,7 @@ export class AgentManager {
 
       // Preserve existing labels and timeline during reload.
       handedToRegistration = true;
-      return this.registerSession(session, storedConfig, agentId, {
+      const agent = await this.registerSession(session, storedConfig, agentId, {
         labels: existing.labels,
         workspaceId: existing.workspaceId,
         owner: existing.owner,
@@ -1296,12 +1387,32 @@ export class AgentManager {
         lastError: preservedLastError,
         attention: preservedAttention,
       });
+      return this.authorizeRegisteredSession(agent);
     } finally {
       if (!handedToRegistration) {
         await this.closeUnregisteredSession(session);
       }
     }
   }
+  private async authorizeRegisteredSession(
+    agent: ManagedAgent,
+    requestedProfile?: AgentAuthorizationLaunchInput["requestedProfile"],
+  ): Promise<ManagedAgent> {
+    try {
+      if (requestedProfile) {
+        await this.authorizationLifecycle?.register(agent, { requestedProfile });
+      } else {
+        await this.authorizationLifecycle?.register(agent);
+      }
+      return agent;
+    } catch (error) {
+      await this.closeAgent(agent.id).catch((closeError) => {
+        this.logger.warn({ agentId: agent.id, err: closeError }, "Failed to close unauthorized agent");
+      });
+      throw error;
+    }
+  }
+
 
   private async closeReloadedSession(session: AgentSession, agentId: string): Promise<void> {
     try {
@@ -1376,6 +1487,7 @@ export class AgentManager {
 
   private async closeAgentRuntime(agentId: string): Promise<void> {
     const agent = this.requireAgent(agentId);
+    this.authorizationLifecycle?.revoke(agentId);
     this.logger.trace(
       {
         agentId,
@@ -1588,6 +1700,7 @@ export class AgentManager {
 
   async setAgentMode(agentId: string, modeId: string): Promise<AgentProviderNotice | null> {
     const agent = this.requireSessionAgent(agentId);
+    this.authorizationLifecycle?.revoke(agentId);
     const notice = (await agent.session.setMode(modeId)) ?? null;
     await this.drainSessionEvents(agentId);
     const currentMode = (await agent.session.getCurrentMode()) ?? modeId;
@@ -1597,6 +1710,7 @@ export class AgentManager {
     if (agent.runtimeInfo) {
       agent.runtimeInfo = { ...agent.runtimeInfo, modeId: currentMode };
     }
+    await this.authorizationLifecycle?.register(agent);
     this.touchUpdatedAt(agent);
     this.emitState(agent);
     return notice;
@@ -1607,6 +1721,7 @@ export class AgentManager {
     const normalizedModelId =
       typeof modelId === "string" && modelId.trim().length > 0 ? modelId : null;
 
+    this.authorizationLifecycle?.revoke(agentId);
     if (agent.session.setModel) {
       await agent.session.setModel(normalizedModelId);
     }
@@ -1616,6 +1731,7 @@ export class AgentManager {
     if (agent.runtimeInfo) {
       agent.runtimeInfo = { ...agent.runtimeInfo, model: normalizedModelId };
     }
+    await this.authorizationLifecycle?.register(agent);
     this.touchUpdatedAt(agent);
     this.emitState(agent);
   }
@@ -1630,6 +1746,7 @@ export class AgentManager {
         ? thinkingOptionId
         : null;
 
+    this.authorizationLifecycle?.revoke(agentId);
     let notice: AgentProviderNotice | null = null;
     if (agent.session.setThinkingOption) {
       notice = (await agent.session.setThinkingOption(normalizedThinkingOptionId)) ?? null;
@@ -1643,6 +1760,7 @@ export class AgentManager {
         thinkingOptionId: normalizedThinkingOptionId,
       };
     }
+    await this.authorizationLifecycle?.register(agent);
     this.touchUpdatedAt(agent);
     this.emitState(agent);
     return notice;
@@ -1655,9 +1773,11 @@ export class AgentManager {
       throw new Error("Agent session does not support setting features");
     }
 
+    this.authorizationLifecycle?.revoke(agentId);
     await agent.session.setFeature(featureId, value);
     await this.drainSessionEvents(agentId);
     agent.config.featureValues = { ...agent.config.featureValues, [featureId]: value };
+    await this.authorizationLifecycle?.register(agent);
     this.touchUpdatedAt(agent);
     this.emitState(agent);
   }
@@ -2271,12 +2391,98 @@ export class AgentManager {
     });
   }
 
+  async requestCapabilityPermission(input: {
+    agentId: string;
+    request: AuthorizationRequest;
+    decision: AuthorizationDecision;
+    grantBounds: {
+      policyDigest: string;
+      ttlSeconds: number;
+      uses: number;
+    };
+  }): Promise<void> {
+    const agent = this.requireSessionAgent(input.agentId);
+    if (input.request.agentId !== agent.id) {
+      throw new Error(`Capability request does not belong to agent ${agent.id}`);
+    }
+    const permission: AgentPermissionRequest = {
+      id: input.request.requestId,
+      provider: agent.provider,
+      name: input.request.toolName,
+      kind: "capability",
+      title: `Allow ${input.request.action}`,
+      description:
+        `${input.grantBounds.uses} use for ${input.request.resource.canonicalId}; ` +
+        `expires ${input.grantBounds.ttlSeconds}s after approval`,
+      capability: {
+        action: input.request.action,
+        toolName: input.request.toolName,
+        parametersDigest: input.request.parametersDigest,
+        resource: input.request.resource,
+        riskTier: input.decision.riskTier,
+        reasonCode: input.decision.reasonCode,
+        policyDigest: input.grantBounds.policyDigest,
+        ttlSeconds: input.grantBounds.ttlSeconds,
+        uses: input.grantBounds.uses,
+      },
+    };
+    const hadPendingPermissions = agent.pendingPermissions.size > 0;
+    agent.pendingPermissions.set(permission.id, permission);
+    if (!hadPendingPermissions && !agent.internal) {
+      this.broadcastAgentAttention(agent, "permission");
+    }
+    this.dispatchStream(agent.id, {
+      type: "permission_requested",
+      provider: agent.provider,
+      request: permission,
+    });
+    this.touchUpdatedAt(agent);
+    await this.persistSnapshot(agent);
+    this.emitState(agent);
+  }
+
   async respondToPermission(
     agentId: string,
     requestId: string,
     response: AgentPermissionResponse,
+    options: {
+      origin?: "agent-socket" | "human-client";
+      approvalId?: string;
+    } = {},
   ): Promise<AgentPermissionResult | void> {
     const agent = this.requireAgent(agentId);
+    const permission = agent.pendingPermissions.get(requestId);
+    if (response.behavior === "allow" && options.origin === "agent-socket") {
+      throw new Error("Agents cannot approve permission requests");
+    }
+    if (permission?.kind === "capability") {
+      if (!this.authorizationLifecycle) {
+        throw new Error("Capability authorization is unavailable");
+      }
+      const trustedHumanApproval = options.origin === "human-client";
+      const owningAgentDenial =
+        response.behavior === "deny" && options.origin === "agent-socket";
+      if (!trustedHumanApproval && !owningAgentDenial) {
+        throw new Error("Capability approvals require an authenticated human approval channel");
+      }
+      await this.authorizationLifecycle.respondToCapabilityPermission({
+        agentId,
+        requestId,
+        behavior: response.behavior,
+        approvalId: options.approvalId ?? options.origin ?? "human-client",
+      });
+      agent.pendingPermissions.delete(requestId);
+      this.dispatchStream(agent.id, {
+        type: "permission_resolved",
+        provider: agent.provider,
+        requestId,
+        resolution: response,
+      });
+      this.touchUpdatedAt(agent);
+      await this.persistSnapshot(agent);
+      this.emitState(agent);
+      return;
+    }
     agent.inFlightPermissionResponses.add(requestId);
 
     try {
